@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import {
   AGENT_BUSY_MAX_AGE_S,
   afterClear,
+  applyBackground,
   applyHandoff,
   agentKey,
   agentsToSend,
@@ -13,6 +14,7 @@ import {
   classifyExit,
   classifyReject,
   emptySnap,
+  hasBackground,
   isHandoff,
   fnv1a64,
   lastPart,
@@ -172,7 +174,7 @@ test('pure: state changes', () => {
   expect(applyWord(s1, 'lead@team-x', 'busy', 6)?.agents).toEqual({ h51b7d7b2747dec59: 'busy 6' })
   expect(s2.main).toBe('busy 5')
   const cleared = afterClear({ ...s2, title: 'T', effort: 'max', seq: 4, interactive: true }, 50)
-  expect(cleared).toEqual({ seq: 4, main: 'idle 50', agents: {}, effort: 'max', title: null, interactive: true, handoff: false })
+  expect(cleared).toEqual({ seq: 4, main: 'idle 50', agents: {}, effort: 'max', title: null, interactive: true, handoff: false, background: false })
 })
 
 test('pure: agents sent: old busy dropped, 64 latest kept', () => {
@@ -209,7 +211,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.4.1', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -225,7 +227,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.4.1', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -926,7 +928,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.4.1', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.5.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -1516,4 +1518,68 @@ test('pure: handoff in the snapshot', () => {
   expect(buildUpdate(set, true, rec, 1).state).toMatchObject({ handoff: true })
   expect('handoff' in buildUpdate({ ...set, handoff: false }, true, rec, 1).state).toBe(false)
   expect('handoff' in buildUpdate(old, true, rec, 1).state).toBe(false)
+})
+
+test('pure: hasBackground', () => {
+  expect(hasBackground({ background_tasks: [{ id: 'b1', type: 'shell', status: 'running', description: 'd' }] })).toBe(true)
+  expect(hasBackground({ background_tasks: [], session_crons: [{}] })).toBe(true)
+  expect(hasBackground({ background_tasks: [], session_crons: [] })).toBe(false)
+  expect(hasBackground({})).toBe(false)
+  expect(hasBackground({ background_tasks: 'x' })).toBe(false)
+  expect(hasBackground({ background_tasks: 'x', session_crons: 3 })).toBe(false)
+  expect(hasBackground(undefined)).toBe(false)
+  expect(hasBackground(null)).toBe(false)
+  expect(hasBackground(42)).toBe(false)
+  for (const type of ['subagent', 'workflow', 'cloud session']) expect(hasBackground({ background_tasks: [{ type }] })).toBe(true)
+  for (const type of ['monitor', 'dream', 'auto-mode scan', 'memory import', 'MCP task', 'teammate']) expect(hasBackground({ background_tasks: [{ type }] })).toBe(false)
+  expect(hasBackground({ background_tasks: [{ type: 'dream' }, { type: 'shell' }] })).toBe(true)
+  expect(hasBackground({ background_tasks: ['shell', 3, null, {}] })).toBe(false)
+  expect(hasBackground({ background_tasks: [{ type: 'dream' }], session_crons: [{}] })).toBe(true)
+})
+
+test('states: a Stop with background work sends background until the next prompt', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await w.clock.settle()
+  const work = [{ id: 'b1', type: 'shell', status: 'running', description: 'd' }]
+  const seen: string[] = []
+  const steps = [
+    () => prompt($),
+    () => stop($, { background_tasks: work }),
+    () => turn($),
+    () => stop($, { agent_id: 'a1', background_tasks: work }),
+    () => prompt($),
+    () => stop($, { session_crons: [{}] }),
+    () => stop($, { background_tasks: [], session_crons: [] }),
+  ]
+  for (const step of steps) {
+    const n = w.sent.length
+    await step()
+    await w.clock.settle()
+    seen.push(w.sent.length > n ? `${word(last(w).state.main)}/${last(w).state.background === true}` : 'no send')
+  }
+  expect(seen).toEqual(['busy/false', 'idle/true', 'no send', 'no send', 'busy/false', 'idle/true', 'idle/false'])
+})
+
+test('pure: background in the snapshot', () => {
+  expect(emptySnap().background).toBe(false)
+  const idle = { ...emptySnap(), main: 'idle 5', background: true }
+  const busy = applyWord(idle, undefined, 'busy', 9)!
+  expect(busy.background).toBe(false)
+  expect(busy.main).toBe('busy 9')
+  expect(applyWord(idle, undefined, 'idle', 9)).toBe(null)
+  expect(applyWord(idle, undefined, 'waiting', 9)?.background).toBe(false)
+  expect(applyWord({ ...idle, main: 'busy 5' }, 'ag1', 'busy', 9)?.background).toBe(true)
+  const set = applyBackground({ ...emptySnap(), main: 'idle 5' }, true)!
+  expect(set.background).toBe(true)
+  expect(set.main).toBe('idle 5')
+  expect(applyBackground(set, true)).toBe(null)
+  const { background: _b, ...old } = emptySnap()
+  expect(applyBackground(old, false)).toBe(null)
+  expect(applyBackground(old, true)?.background).toBe(true)
+  expect(afterClear(set, 50).background).toBe(false)
+  const rec = buildRecord({ nowMs: NOW, sessionId: 's', root: '/r/x', model: 'm', version: 'v', usage: { startedAt: NOW, context: { window: 1 }, rateLimits: [] }, title: null, effort: null })
+  expect(buildUpdate(set, true, rec, 1).state).toMatchObject({ background: true })
+  expect('background' in buildUpdate({ ...set, background: false }, true, rec, 1).state).toBe(false)
+  expect('background' in buildUpdate(old, true, rec, 1).state).toBe(false)
 })

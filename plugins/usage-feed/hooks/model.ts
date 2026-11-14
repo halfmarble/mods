@@ -4,7 +4,7 @@ import type { UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.4.1'
+export const MOD_VERSION = '1.5.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -61,7 +61,7 @@ export const TABS_SCRIPT = [
 
 export type Word = 'busy' | 'waiting' | 'idle'
 
-export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false })
+export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false, background: false })
 
 // "<word> <epoch seconds>"
 export const wordOf = (line: string | null | undefined): string | undefined => line?.split(' ')[0]
@@ -99,11 +99,13 @@ export const applyWord = (snap: UsageFeedSnap, agentId: string | undefined, word
   const line = word === null ? null : `${word} ${nowS}`
   if (agentId === undefined || agentId === '') {
     if (line === null) return null
-    // A new turn (busy) or a question (waiting) ends the handoff; idle leaves it as the Stop step set it
+    // A new turn (busy) or a question (waiting) ends the handoff and the background flag; idle leaves both as the Stop
+    // step set them
     const handoff = word === 'idle' ? (snap.handoff ?? false) : false
-    const sameHandoff = (snap.handoff ?? false) === handoff
-    if (wordOf(snap.main) === word) return sameHandoff ? null : { ...snap, handoff }
-    return { ...snap, main: line, handoff }
+    const background = word === 'idle' ? (snap.background ?? false) : false
+    const same = (snap.handoff ?? false) === handoff && (snap.background ?? false) === background
+    if (wordOf(snap.main) === word) return same ? null : { ...snap, handoff, background }
+    return { ...snap, main: line, handoff, background }
   }
   const key = agentKey(agentId)
   const agents = { ...snap.agents }
@@ -119,6 +121,26 @@ export const applyWord = (snap: UsageFeedSnap, agentId: string | undefined, word
 
 // The snapshot with the handoff flag set, or null when it already holds that value
 export const applyHandoff = (snap: UsageFeedSnap, handoff: boolean): UsageFeedSnap | null => ((snap.handoff ?? false) === handoff ? null : { ...snap, handoff })
+
+// The snapshot with the background flag set, or null when it already holds that value
+export const applyBackground = (snap: UsageFeedSnap, background: boolean): UsageFeedSnap | null => ((snap.background ?? false) === background ? null : { ...snap, background })
+
+// The background_tasks types whose end wakes the session. A task started with the Monitor tool is listed as 'shell'
+// (measured); 'monitor' (MCP and WebSocket monitors, among them Claude Code's own ambient ones), 'dream', 'auto-mode scan',
+// 'memory import', 'MCP task' and 'teammate' are not counted
+export const WAKING_TASK_TYPES: readonly string[] = ['shell', 'subagent', 'workflow', 'cloud session']
+
+// Whether a Stop lists background work that will wake the session, or a scheduled wake-up: a background_tasks entry of a
+// WAKING_TASK_TYPES type, or a non-empty session_crons array. Only this yes or no is read; no id, command, description or
+// cron text is.
+export const hasBackground = (e: unknown): boolean => {
+  if (typeof e !== 'object' || e === null) return false
+  const { background_tasks, session_crons } = e as { background_tasks?: unknown; session_crons?: unknown }
+  const waking =
+    Array.isArray(background_tasks) &&
+    background_tasks.some((t) => typeof t === 'object' && t !== null && WAKING_TASK_TYPES.includes((t as { type?: unknown }).type as string))
+  return waking || (Array.isArray(session_crons) && session_crons.length > 0)
+}
 
 // A line that ends "with" and says start, session or fresh ("Start the next session in `~/work` with:")
 const WITH_START = (line: string): boolean => /\bwith$/i.test(line) && /\b(?:start|session|fresh)/i.test(line)
@@ -233,7 +255,7 @@ export const buildUpdate = (
   can_update: true as const,
   interactive,
   record,
-  state: { main: snap.main, agents: agentsToSend(snap.agents, nowS), ...(snap.handoff === true ? { handoff: true as const } : {}) },
+  state: { main: snap.main, agents: agentsToSend(snap.agents, nowS), ...(snap.handoff === true ? { handoff: true as const } : {}), ...(snap.background === true ? { background: true as const } : {}) },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
 })
@@ -249,7 +271,7 @@ export const updateText = (u: ReturnType<typeof buildUpdate>): { text: string; d
 export const buildEnd = (seq: number, sessionId: string) => ({ v: WIRE_VERSION, kind: 'end' as const, seq, mod: MOD_VERSION, session_id: sessionId })
 
 // The session's snapshot after /clear or a resume: the same process under a new id, main idle, no agents, no name
-export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false })
+export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false })
 
 // ---------------------------------------------------------------- Terminal's tab bar
 

@@ -13,6 +13,9 @@ export type UsageFeedSnap = {
   // Whether the main thread's last reply, at its last Stop, handed off to a new session (isHandoff); absent in snapshots
   // saved by 1.3.0 and earlier, read as false
   handoff?: boolean
+  // Whether, at the main thread's last Stop, Claude Code listed background work in flight or a scheduled wake-up
+  // (hasBackground); absent in snapshots saved by 1.4.1 and earlier, read as false
+  background?: boolean
 }
 
 declare module 'claude-code' {
