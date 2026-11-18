@@ -55,7 +55,8 @@ For each session, about every 10 seconds and at each change:
   session, a start in a folder or a starting prompt, and names no Terminal tab and no "without" before "session", or
   ends "with:" and says start, session or fresh, and whether, when its last turn ended, Claude Code listed background
   work still running or a scheduled wake-up (`background`; only yes or no is sent, nothing of the work itself);
-- whether the session is interactive (a `claude -p` run is not);
+- whether the session is interactive (a `claude -p` run is not, nor is a background session that Claude Code's daemon
+  runs, which the mod tells from `CLAUDE_CODE_SESSION_KIND` being `bg`);
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.

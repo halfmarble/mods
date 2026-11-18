@@ -352,7 +352,10 @@ const runUpdate = async ($: EngineInterface, ctx: Ctx, token: string): Promise<v
 const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const snap = await bump($, ctx)
   const nowMs = await $.clock.now()
-  const interactive = snap.interactive ?? (await $.session.surfaces()).length > 0
+  // A background session that Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND is 'bg') is sent as not interactive, as
+  // a claude -p run is: it counts toward the limits and gets no row or bar of its own
+  const background = (await $.env.get('CLAUDE_CODE_SESSION_KIND')) === 'bg'
+  const interactive = !background && (snap.interactive ?? (await $.session.surfaces()).length > 0)
   const record = buildRecord({
     nowMs,
     sessionId: await $.session.id(),

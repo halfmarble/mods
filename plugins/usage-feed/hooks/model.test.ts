@@ -211,7 +211,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.1', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -227,7 +227,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.1', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -588,6 +588,26 @@ test('interactive without session.start and no surface: false', async ($, on) =>
   expect(last(w).interactive).toBe(false)
 })
 
+// A background session Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND=bg) starts interactive and has a surface: it
+// is sent as not interactive all the same, so devTopBars counts it toward the limits and gives it no row
+test('interactive false: a background session (CLAUDE_CODE_SESSION_KIND bg), whatever session.start and the surfaces say', async ($, on) => {
+  const w = wire(on, { surfaces: [{}], home: { HOME: '/home/t', CLAUDE_CODE_SESSION_KIND: 'bg' } })
+  await start($, true)
+  await w.clock.settle()
+  expect(last(w).interactive).toBe(false)
+  expect(last(w).record.session_id).toBe('sess-1')
+  await prompt($)
+  await w.clock.settle()
+  expect(last(w).interactive).toBe(false)
+})
+
+test('interactive true: CLAUDE_CODE_SESSION_KIND other than bg changes nothing', async ($, on) => {
+  const w = wire(on, { surfaces: [], home: { HOME: '/home/t', CLAUDE_CODE_SESSION_KIND: 'interactive' } })
+  await start($, true)
+  await w.clock.settle()
+  expect(last(w).interactive).toBe(true)
+})
+
 test('effort: the main thread sets it, an agent does not', async ($, on) => {
   const w = wire(on)
   await tool($, { agent_id: 'ag1', effort: { level: 'low' } })
@@ -928,7 +948,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.5.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.5.1', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
