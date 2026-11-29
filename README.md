@@ -1,7 +1,7 @@
 # halfmarble mods
 
 Claude Code mods by Halfmarble LLC, in one marketplace named `halfmarble`. These mods are made by Halfmarble LLC, which
-is not affiliated with, sponsored by or endorsed by Anthropic.
+is not affiliated with, sponsored by or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.
 
 | Mod | What it does |
 | --- | --- |

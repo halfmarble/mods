@@ -33,6 +33,8 @@ import {
   emptySnap,
   hasBackground,
   isHandoff,
+  keepMonitorId,
+  monitorTaskId,
   nextTabs,
   marketplaceFailure,
   parseReply,
@@ -107,6 +109,9 @@ type Ctx = {
   // A click on this session's row in devTopBars' panel: its tty (a promise, started on the first send that needs it; null
   // where there is none to use), one wait loop per app, when each last failed, and whether a select runs. Kept in module memory, never in $.state.
   wait: { tty: Promise<string | null> | null; loops: Map<string, boolean>; failedAt: Map<string, number>; selecting: boolean }
+  // The task ids the Monitor tool returned in this process (monitorTaskId), so a Stop counts those tasks and no plugin's
+  // own monitors. Kept in module memory, never in $.state, never sent or logged; a reload of the mod forgets them.
+  monitorIds: Set<string>
 }
 
 // Read-modify-write of the snapshot one at a time: hooks run side by side
@@ -425,6 +430,7 @@ export const register: Register = (on, options) => {
     tabsDropped: 0,
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
+    monitorIds: new Set(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -453,6 +459,13 @@ export const register: Register = (on, options) => {
 
   }).catch((_, e, next) => next(e))
   on('classic.PostToolUse', async ($, e, next) => {
+    // Noted before any await, so the Stop that follows this call finds it
+    try {
+      const id = monitorTaskId(e)
+      if (id !== null) keepMonitorId(ctx.monitorIds, id)
+    } catch {
+      // as observe
+    }
     await observe($, ctx, steps(effortStep(e), wordStep(agentOf(e), 'busy')))
     return next(e)
 
@@ -474,7 +487,7 @@ export const register: Register = (on, options) => {
       // Only the yes or no is kept; nothing of the reply, and nothing of the background work, is stored, logged or sent
       agentOf(e)
         ? () => null
-        : steps(wordStep(undefined, 'idle'), handoffStep(isHandoff((e as { last_assistant_message?: unknown }).last_assistant_message)), backgroundStep(hasBackground(e))),
+        : steps(wordStep(undefined, 'idle'), handoffStep(isHandoff((e as { last_assistant_message?: unknown }).last_assistant_message)), backgroundStep(hasBackground(e, ctx.monitorIds))),
     ))
     return next(e)
 

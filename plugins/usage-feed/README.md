@@ -2,11 +2,12 @@
 
 A Claude Code mod that tells devTopBars (the paid macOS menu-bar app) how much of your Claude Code plan you have used
 and what each of your running sessions is doing. devTopBars shows the 5-hour and weekly limits and one bar per session,
-and a session's state: busy, ask (it waits for your answer), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command too), subagent,
+and a session's state: busy, ask (it waits for your answer), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
 workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), or handoff (idle, and either its last reply hands
 off to a new session, or past 250,000 tokens of context or 16 hours: time for a new session).
 
-usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic.
+usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic. Claude and
+Claude Code are trademarks of Anthropic.
 
 ## Install
 
@@ -52,9 +53,12 @@ For each session, about every 10 seconds and at each change:
   1 to 64 letters and digits is sent as a hash), each with the second it began, and whether the session's last reply
   handed off to a new session (`handoff`), which the mod tells from Claude Code's last reply when a turn ends: a line
   ending in ":" right before a plain or text code block (the prompt to start it with) that names a new, fresh or next
-  session, a start in a folder or a starting prompt, and names no Terminal tab and no "without" before "session", or
-  ends "with:" and says start, session or fresh, and whether, when its last turn ended, Claude Code listed background
-  work still running or a scheduled wake-up (`background`; only yes or no is sent, nothing of the work itself);
+  session, a session to start or one started in a folder, a start in a folder (Claude Code or `claude` opened or run in
+  one included), or a prompt to start, use, paste, copy or queued (Claude Code's own input prompt, as in "Paste this at
+  the prompt", does not count), and names no Terminal tab unless it names a new, fresh or next session in a folder,
+  and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh, and
+  whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
+  (`background`; only yes or no is sent, nothing of the work itself);
 - whether the session is interactive (a `claude -p` run is not, nor is a background session that Claude Code's daemon
   runs, which the mod tells from `CLAUDE_CODE_SESSION_KIND` being `bg`);
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in

@@ -16,6 +16,9 @@ import {
   emptySnap,
   hasBackground,
   isHandoff,
+  keepMonitorId,
+  monitorTaskId,
+  MONITOR_IDS_MAX,
   fnv1a64,
   lastPart,
   nextTabs,
@@ -211,7 +214,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.1', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.2', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -227,7 +230,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.1', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.2', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -948,7 +951,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.5.1', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.5.2', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -1477,6 +1480,70 @@ test('pure: isHandoff', () => {
   expect(isHandoff('Saved. Prompt for the next session:\n\n```\nGo on.\n```')).toBe(true)
   expect(isHandoff('For your next task, start a fresh session in `~/work/beta`:\n\n```\nGo on.\n```')).toBe(true)
   expect(isHandoff('Starting prompt:\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Please continue in a fresh session:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Everything is pushed. Prompts for the fresh sessions:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('This session is large, so start a fresh one. Everything is committed. To continue:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('To start the build session that makes the change:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('To get there, start a session in the worktree with this prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('The docs question, for a session started in the docs folder:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('**Session 2**, started in `~/work/beta`:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('When you are ready, start in `~/work/beta`:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Open Claude Code in `~/x` and paste this into the prompt to start:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Run `claude` in `~/x`; then type this at the prompt for the build work:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Open a terminal in `~/work/beta`, run `claude`, and paste this into the prompt to start the work:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Suggested next prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Everything is committed. Start prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Prompt to use once the merge is in:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('State is committed; here is the prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('To go on, start fresh:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff("If you'd rather start it by hand, use this prompt:" + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Paste one of two prompts below:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff("The same prompt, if you'd rather paste it:" + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('The prompt is queued there. Type `go` in that folder:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('That loads the queued prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Start it with:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('In a new Terminal tab, start a new session in `~/x`:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('In a new Terminal tab, start a new Claude Code session in `~/x`:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('The list is without the finished item. Please start a fresh session for the next one:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff("If you'd rather start it by hand, copy this prompt:" + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Everything is committed. To go on, use these two prompts:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Use the following two short prompts:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Paste this short handoff prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Paste this handoff prompt:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff("State is committed; here's the prompt:" + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Copy one of two prompts above:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('In a new Terminal tab, start a new Claude Code review session in `~/x`:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Launch Claude Code in `~/work/beta` and paste this:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('To start the review session a second time, give it this:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('Start the session a bit later in the worktree folder:' + '\n\n```\nGo on.\n```')).toBe(true)
+  expect(isHandoff('In a second new Terminal tab, start session B with the same command:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('In a second Terminal tab, start a new session and type:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('This is what the new rows look like. These are the three sessions, rebuilt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Start it later. The session list now reads:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Start-up of the session took 3 s:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('To start, type this in session A:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff("The new sessions' rows now read:" + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Use the following system prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Here is the prompt the reviewer got:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('This session started in the main checkout; its log:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('If the prompt asks for a key, paste:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Paste this at the prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Copy it into the prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('At the prompt, paste:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Use this at the prompt to reload:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Paste this in the prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Copy this to the prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Paste this into your prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Open the app and paste this into its prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff("Paste this into Claude Code's prompt below:" + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff("Paste this into Claude's prompt below:" + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Paste this into the input prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Paste this at the prompt, then copy it into the prompt:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Run this in the prompt to start it next to the headless ones:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('You can do it here without starting a new session:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Run it here, without opening a new session:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Do it in place, without needing a new session; type:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
+  expect(isHandoff('Session 2 ended. It started in the main checkout; its log:' + '\n\n```\n/reload-plugins\n```')).toBe(false)
   expect(isHandoff('1. In a new Terminal tab, start the test session:\n\n```\ncd ~/x\n```')).toBe(false)
   expect(isHandoff('You can close it right now without a new session by typing this here:\n\n```\ngit push\n```')).toBe(false)
   expect(isHandoff('Type this at the prompt:\n\n```\n/reload-plugins\n```')).toBe(false)
@@ -1555,6 +1622,64 @@ test('pure: hasBackground', () => {
   expect(hasBackground({ background_tasks: [{ type: 'dream' }, { type: 'shell' }] })).toBe(true)
   expect(hasBackground({ background_tasks: ['shell', 3, null, {}] })).toBe(false)
   expect(hasBackground({ background_tasks: [{ type: 'dream' }], session_crons: [{}] })).toBe(true)
+  // A Monitor tool's task as Claude Code 2.1.329 lists it (a Stop input captured 2026-11-20): 'monitor' with its command.
+  // A plugin's own monitor is listed the same way, so only the id tells them apart.
+  const monitorTool = { id: 'bwzjmvexv', type: 'monitor', status: 'running', description: 'id probe 25s sleep', command: 'sleep 25; echo probe-done' }
+  const pluginMonitor = { id: 'bplugin01', type: 'monitor', status: 'running', description: 'd', command: 'tail -f x.log' }
+  const ids = new Set(['bwzjmvexv'])
+  expect(hasBackground({ background_tasks: [monitorTool], session_crons: [] }, ids)).toBe(true)
+  expect(hasBackground({ background_tasks: [pluginMonitor, monitorTool] }, ids)).toBe(true)
+  expect(hasBackground({ background_tasks: [monitorTool], session_crons: [] })).toBe(false)
+  expect(hasBackground({ background_tasks: [monitorTool] }, new Set(['other']))).toBe(false)
+  expect(hasBackground({ background_tasks: [pluginMonitor] }, ids)).toBe(false)
+  // A WebSocket Monitor the tool started carries no command (Stop captured 2026-11-20): counted by its id alone
+  const wsMonitor = { id: 'sbbjwe32w', type: 'monitor', status: 'running', description: 'ws id probe' }
+  expect(hasBackground({ background_tasks: [wsMonitor] }, new Set(['sbbjwe32w']))).toBe(true)
+  expect(hasBackground({ background_tasks: [wsMonitor] }, ids)).toBe(false)
+  // MCP monitors carry server and tool, WebSocket ones (ambient among them) nothing: not counted unless their id is one
+  expect(hasBackground({ background_tasks: [{ id: 'm1', type: 'monitor', status: 'running', description: 'd', server: 's', tool: 't' }] }, ids)).toBe(false)
+  for (const id of [undefined, null, 3, {}, ['bwzjmvexv']]) expect(hasBackground({ background_tasks: [{ type: 'monitor', id, command: 'x' }] }, ids)).toBe(false)
+  // The id counts whatever the type (2.1.325 listed the Monitor tool's task as 'shell'); an uncounted type with another id does not
+  expect(hasBackground({ background_tasks: [{ id: 'bwzjmvexv', type: 'dream' }] }, ids)).toBe(true)
+  for (const type of ['dream', 'auto-mode scan', 'MCP task', 'teammate']) expect(hasBackground({ background_tasks: [{ type, id: 'x', command: 'x' }] }, ids)).toBe(false)
+})
+
+test('pure: monitorTaskId', () => {
+  // A Monitor PostToolUse as Claude Code 2.1.329 gives it (captured 2026-11-20)
+  const post = {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Monitor',
+    tool_input: { description: 'id probe 25s sleep', timeout_ms: 300000, command: 'sleep 25; echo probe-done' },
+    tool_response: { taskId: 'bwzjmvexv', timeoutMs: 300000, persistent: false },
+    tool_use_id: 'toolu_018radvcph1Ex7YLCk393MR5',
+  }
+  expect(monitorTaskId(post)).toBe('bwzjmvexv')
+  // A WebSocket Monitor's PostToolUse: a url instead of a command, the same taskId field
+  expect(monitorTaskId({ ...post, tool_input: { description: 'ws id probe', timeout_ms: 300000, ws: { url: 'ws://127.0.0.1:48731/' } }, tool_response: { taskId: 'sbbjwe32w', timeoutMs: 300000, persistent: false } })).toBe('sbbjwe32w')
+  expect(monitorTaskId({ ...post, tool_name: 'Bash' })).toBe(null)
+  expect(monitorTaskId({ ...post, tool_name: 'monitor' })).toBe(null)
+  expect(monitorTaskId({ ...post, tool_response: { task_id: 'bwzjmvexv' } })).toBe(null)
+  for (const tool_response of [undefined, null, 'bwzjmvexv', 3, []]) expect(monitorTaskId({ ...post, tool_response })).toBe(null)
+  for (const taskId of [undefined, null, 3, '', 'a'.repeat(65), 'a b', 'a/b', '../x']) expect(monitorTaskId({ ...post, tool_response: { taskId } })).toBe(null)
+  expect(monitorTaskId({ ...post, tool_response: { taskId: 'a'.repeat(64) } })).toBe('a'.repeat(64))
+  expect(monitorTaskId({ ...post, tool_response: { taskId: 'A-z_9' } })).toBe('A-z_9')
+  for (const e of [undefined, null, 42, 'x']) expect(monitorTaskId(e)).toBe(null)
+})
+
+test('pure: keepMonitorId keeps the newest MONITOR_IDS_MAX', () => {
+  const ids = new Set<string>()
+  for (let i = 0; i < MONITOR_IDS_MAX + 2; i++) keepMonitorId(ids, `b${i}`)
+  expect(ids.size).toBe(MONITOR_IDS_MAX)
+  expect(ids.has('b0')).toBe(false)
+  expect(ids.has('b1')).toBe(false)
+  expect(ids.has('b2')).toBe(true)
+  expect(ids.has(`b${MONITOR_IDS_MAX + 1}`)).toBe(true)
+  // Kept again, an id becomes the newest
+  keepMonitorId(ids, 'b2')
+  keepMonitorId(ids, 'new')
+  expect(ids.has('b2')).toBe(true)
+  expect(ids.has('b3')).toBe(false)
+  expect(ids.size).toBe(MONITOR_IDS_MAX)
 })
 
 test('states: a Stop with background work sends background until the next prompt', async ($, on) => {
@@ -1579,6 +1704,58 @@ test('states: a Stop with background work sends background until the next prompt
     seen.push(w.sent.length > n ? `${word(last(w).state.main)}/${last(w).state.background === true}` : 'no send')
   }
   expect(seen).toEqual(['busy/false', 'idle/true', 'no send', 'no send', 'busy/false', 'idle/true', 'idle/false'])
+})
+
+test('states: a Stop sends background for a task the Monitor tool started, never for a plugin\'s own monitor', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await w.clock.settle()
+  // The Monitor tool's task as Claude Code 2.1.329 lists it (Stop inputs captured 2026-11-20); a plugin's monitor as
+  // read in 2.1.329's code and a subagent's taken to be the same: all 'monitor' with a command
+  const monitorTool = { id: 'bwzjmvexv', type: 'monitor', status: 'running', description: 'd', command: 'sleep 25; echo probe-done' }
+  const agentMonitor = { id: 'bagent001', type: 'monitor', status: 'running', description: 'd', command: 'sleep 9' }
+  const pluginMonitor = { id: 'bplugin01', type: 'monitor', status: 'running', description: 'd', command: 'tail -f x.log' }
+  const mcpMonitor = { id: 'm1', type: 'monitor', status: 'running', description: 'd', server: 's', tool: 't' }
+  const monitorCall = (taskId: string, extra: object = {}) =>
+    tool($, { tool_name: 'Monitor', tool_input: { command: 'x', description: 'd' }, tool_response: { taskId, timeoutMs: 300000, persistent: false }, ...extra })
+  const seen: string[] = []
+  // Each step's send, or "no send"; the tool calls between them are not recorded
+  const record = async (step: () => Promise<unknown>) => {
+    const n = w.sent.length
+    await step()
+    await w.clock.settle()
+    seen.push(w.sent.length > n ? `${word(last(w).state.main)}/${last(w).state.background === true}` : 'no send')
+  }
+  const quiet = async (step: () => Promise<unknown>) => {
+    await step()
+    await w.clock.settle()
+  }
+  await record(() => prompt($))
+  await record(() => stop($, { background_tasks: [pluginMonitor, mcpMonitor], session_crons: [] }))
+  await record(() => prompt($))
+  // A taskId from another tool is not noted
+  await quiet(() => tool($, { tool_response: { taskId: 'bplugin01' } }))
+  await quiet(() => monitorCall('bwzjmvexv'))
+  await record(() => stop($, { background_tasks: [pluginMonitor, monitorTool], session_crons: [] }))
+  await record(() => prompt($))
+  await record(() => stop($, { background_tasks: [pluginMonitor], session_crons: [] }))
+  await record(() => prompt($))
+  // A subagent's Monitor call is noted too
+  await quiet(() => monitorCall('bagent001', { agent_id: 'a1' }))
+  await record(() => stop($, { background_tasks: [agentMonitor], session_crons: [] }))
+  expect(seen).toEqual(['busy/false', 'idle/false', 'busy/false', 'idle/true', 'busy/false', 'idle/false', 'busy/false', 'idle/true'])
+})
+
+test('the Monitor task ids are never written to $.state or sent', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await prompt($)
+  await tool($, { tool_name: 'Monitor', tool_input: { command: 'sleep 1' }, tool_response: { taskId: 'bsecret01' } })
+  await stop($, { background_tasks: [{ id: 'bsecret01', type: 'monitor', status: 'running', description: 'd', command: 'sleep 1' }] })
+  await w.clock.settle()
+  expect(last(w).state.background).toBe(true)
+  expect(JSON.stringify(w.saved)).not.toContain('bsecret01')
+  for (const s of w.sent) expect(JSON.stringify(s.body)).not.toContain('bsecret01')
 })
 
 test('pure: background in the snapshot', () => {

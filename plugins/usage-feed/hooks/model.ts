@@ -4,7 +4,7 @@ import type { UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.5.1'
+export const MOD_VERSION = '1.5.2'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -125,41 +125,110 @@ export const applyHandoff = (snap: UsageFeedSnap, handoff: boolean): UsageFeedSn
 // The snapshot with the background flag set, or null when it already holds that value
 export const applyBackground = (snap: UsageFeedSnap, background: boolean): UsageFeedSnap | null => ((snap.background ?? false) === background ? null : { ...snap, background })
 
-// The background_tasks types whose end wakes the session. A task started with the Monitor tool is listed as 'shell'
-// (measured); 'monitor' (MCP and WebSocket monitors, among them Claude Code's own ambient ones), 'dream', 'auto-mode scan',
-// 'memory import', 'MCP task' and 'teammate' are not counted
+// The background_tasks types whose end wakes the session. 'monitor', 'dream', 'auto-mode scan', 'memory import', 'MCP
+// task' and 'teammate' are not counted; a task the Monitor tool started is counted by its id (monitorTaskId), whatever
+// its type: Claude Code 2.1.325 listed it as 'shell', 2.1.329 as 'monitor' (both measured), the type 2.1.329 gives a
+// plugin's own monitors too (read in its code, not seen in a Stop)
 export const WAKING_TASK_TYPES: readonly string[] = ['shell', 'subagent', 'workflow', 'cloud session']
 
+// The most Monitor tool task ids a session keeps; past it the oldest is forgotten
+export const MONITOR_IDS_MAX = 256
+
+// The task id a Monitor tool call returned, from its PostToolUse: tool_response.taskId, the id the Stop's
+// background_tasks entry for that task carries (measured on Claude Code 2.1.329, 2026-11-20: a command Monitor in a
+// command hook and in a hooks module's classic.PostToolUse, a WebSocket Monitor, listed with no command, in a command
+// hook). null for any other tool, or an id outside [A-Za-z0-9_-]{1,64}.
+export const monitorTaskId = (e: unknown): string | null => {
+  if (typeof e !== 'object' || e === null) return null
+  const { tool_name, tool_response } = e as { tool_name?: unknown; tool_response?: unknown }
+  if (tool_name !== 'Monitor' || typeof tool_response !== 'object' || tool_response === null) return null
+  const id = (tool_response as { taskId?: unknown }).taskId
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null
+}
+
+// Keep a Monitor task id, newest last, at most MONITOR_IDS_MAX; changes `ids` in place
+export const keepMonitorId = (ids: Set<string>, id: string): void => {
+  ids.delete(id)
+  ids.add(id)
+  while (ids.size > MONITOR_IDS_MAX) ids.delete(ids.values().next().value as string)
+}
+
 // Whether a Stop lists background work that will wake the session, or a scheduled wake-up: a background_tasks entry of a
-// WAKING_TASK_TYPES type, or a non-empty session_crons array. Only this yes or no is read; no id, command, description or
-// cron text is.
-export const hasBackground = (e: unknown): boolean => {
+// WAKING_TASK_TYPES type or whose id is one of this session's Monitor tool tasks (`monitorIds`), or a non-empty
+// session_crons array. Only this yes or no is kept; of an entry only its type and id are read, the id only to look it up
+// in `monitorIds`, and no command, description or cron text is read.
+export const hasBackground = (e: unknown, monitorIds: ReadonlySet<string> = new Set()): boolean => {
   if (typeof e !== 'object' || e === null) return false
   const { background_tasks, session_crons } = e as { background_tasks?: unknown; session_crons?: unknown }
   const waking =
     Array.isArray(background_tasks) &&
-    background_tasks.some((t) => typeof t === 'object' && t !== null && WAKING_TASK_TYPES.includes((t as { type?: unknown }).type as string))
+    background_tasks.some((t) => {
+      if (typeof t !== 'object' || t === null) return false
+      const task = t as { type?: unknown; id?: unknown }
+      return WAKING_TASK_TYPES.includes(task.type as string) || (typeof task.id === 'string' && monitorIds.has(task.id))
+    })
   return waking || (Array.isArray(session_crons) && session_crons.length > 0)
 }
 
 // A line that ends "with" and says start, session or fresh ("Start the next session in `~/work` with:")
 const WITH_START = (line: string): boolean => /\bwith$/i.test(line) && /\b(?:start|session|fresh)/i.test(line)
-// A line that names a new, fresh or next session, a start in a folder, or the prompt to start one ("Prompt for the next
-// session:", "To start, open a new session in `~/work`:", "Starting prompt:")
-const NAMES_SESSION =
-  /\b(?:new|fresh|next)\b[^\n]*\bsession\b|\bsession\b[^\n]*\b(?:new|fresh|next)\b|\bstart\b[^\n]*\b(?:in|from)\s+[`~/]|\b(?:starting|suggested)\s+prompt\b|\bprompt\s+(?:for|to\s+start)\b|\bstart(?:ing)?\s+fresh\b/i
-// Steps of a test in other tabs, and a command typed here, are not a handoff
-const NOT_HANDOFF = /\bterminal tabs?\b|\bwithout\b[^\n]*\bsession\b/i
+// A line that names a session to start or the prompt to start one, by any of these. The whole line is read: a line is
+// often a paragraph whose session words come a sentence or two before the colon ("This session is large, so start a
+// fresh one. Everything is committed. To continue:"); "in one sentence" means with no . ; : ! or ? between the words.
+const NAMES_SESSION = new RegExp(
+  [
+    /\b(?:new|fresh|next)\b[^\n]*\bsession\b/, // "Prompt for the next session"
+    /\b(?:new|fresh|next)\s+sessions\b(?!['’])/, // "Prompts for the fresh sessions", not "the new sessions' rows"
+    /\bsession\b[^\n]*\b(?:new|fresh|next)\b/, // "This session is large, so start a fresh one"
+    /\b(?:a|new)\s+session\s+started\s+(?:in|from)\b/, // "For a session started in the docs folder"
+    /\bsession\s+\d+\b[^.;:!?\n]*\bstarted\s+(?:in|from)\b/, // "**Session 2**, started in `~/x`"
+    /\bstart\b[^\n]*\b(?:in|from)\s+[`~/]/, // "Start in `~/work/beta`"
+    // "Open Claude Code in `~/x`", "Run `claude` in `~/x`"
+    /\b(?:open|launch|run|start)\s+(?:claude(?:\s+code)?|`claude`)\s+(?:in|from)\s+[`~/]/,
+    /\bin\s+[`~/][^\n]*\brun\s+`claude`/, // "Open a terminal in `~/x`, run `claude`"
+    /\b(?:start|starting|suggested(?:\s+next)?)\s+prompt\b/, // "Starting prompt", "Suggested next prompt"
+    /\bprompt\s+(?:for|to\s+start|to\s+use)\b/, // "Prompt to use once the merge is in"
+    /\bhere(?:\s+is|'s)\s+the\s+prompt\s*$/, // "here is the prompt", not "Here is the prompt the reviewer got"
+    /\bstart(?:ing)?\s+fresh\b/, // "To go on, start fresh"
+    // "use this prompt", "paste the start prompt", not "Use the following system prompt"
+    /\b(?:use|paste|copy)\b[^\n]*\b(?:this|that|these|the(?:\s+following)?)\s+(?:(?!system\b)\w+\s+){0,2}prompts?\b/,
+    /\b(?:use|paste|copy)\b[^\n]*\bprompts?\s+(?:below|above)\b/, // "Paste one of two prompts below"
+    // "The same prompt, if you'd rather paste it", not "If the prompt asks for a key, paste"
+    /\b(?:this|that|the|same|queued)\s+prompt\b[^\n]*\bpaste\s+(?:it|this|that)\s*$/,
+    /\bprompt\b[^\n]*\bqueued\b/, // "The prompt is queued there"
+    /\bqueued\b[^\n]*\bprompt\b/, // "That loads the queued prompt"
+  ]
+    .map((r) => r.source)
+    .join('|'),
+  'i',
+)
+// "To start the build session that makes the change", in one sentence; not "Start-up took 3 s. The session list" nor
+// "start, type this in session A". Its letters are spelled in both cases rather than given the i flag, so that a
+// session's label ("session A", "session 2") is a capital letter or a digit, case-sensitively: "start the session a
+// second time" is a start
+const START_SESSION = /\b[Ss][Tt][Aa][Rr][Tt]\b(?!-)[^.;:!?\n]*\b[Ss][Ee][Ss][Ss][Ii][Oo][Nn]\b(?!\s+[A-Z0-9]\b)/
+// Claude Code's own input prompt, where a command is typed, names no session to start ("Paste this at the prompt:",
+// "Copy it into the prompt:", "At the prompt, paste:"): every such phrase is left out of the line before NAMES_SESSION
+// reads it
+const AT_PROMPT = /\b(?:at|into|in|to)\s+(?:the|your|its|claude(?:\s+code)?'s)\s+(?:input\s+)?prompt\b/gi
+// Steps of a test in other tabs, and a command typed here without a new session, are not a handoff. A line with a
+// Terminal tab is one only when it starts a new, fresh or next session in a folder ("In a new Terminal tab, start a new
+// Claude Code session in `~/x`:"); "without ... session" vetoes only within one sentence
+const NOT_HANDOFF = (line: string): boolean =>
+  (/\bterminal tabs?\b/i.test(line) &&
+    !/\b(?:new|fresh|next)\s+(?:\w+\s+){0,3}session\s+(?:in|from)\s+[`~/]/i.test(line)) ||
+  /\bwithout\b[^.;:!?\n]*\bsession\b/i.test(line)
 
 // A reply that hands off to a new session: a line ending in ":" right before a plain or text code block, the prompt to
-// start it with, that is WITH_START or NAMES_SESSION and not NOT_HANDOFF. A block in another language ("Run it with:"
-// before a bash block), or a line that names no new session ("It failed with:"), is not one.
+// start it with, that is WITH_START, or NAMES_SESSION or START_SESSION and not NOT_HANDOFF. A block in another language
+// ("Run it with:" before a bash block), or a line that names no new session ("It failed with:"), is not one.
 export const isHandoff = (text: unknown): boolean => {
   if (typeof text !== 'string') return false
   const re = /^([^\n]*):[ \t]*\n(?:[ \t]*\n)*[ \t]*```(?:text|txt|plaintext)?[ \t]*\n/gim
   for (const m of text.matchAll(re)) {
     const line = m[1] ?? ''
-    if (WITH_START(line) || (NAMES_SESSION.test(line) && !NOT_HANDOFF.test(line))) return true
+    const read = line.replace(AT_PROMPT, ' ')
+    if (WITH_START(line) || ((NAMES_SESSION.test(read) || START_SESSION.test(read)) && !NOT_HANDOFF(line))) return true
   }
   return false
 }
