@@ -24,6 +24,9 @@ import {
   applyBackground,
   applyHandoff,
   applyWord,
+  askKey,
+  askOf,
+  asksToSend,
   buildEnd,
   buildRecord,
   buildUpdate,
@@ -41,12 +44,15 @@ import {
   parseTtyLine,
   parseWaitReply,
   parseUpdateJson,
+  pruneAsks,
   selectScript,
   slowAfter,
   socketPath,
+  surfaceOf,
   tabsKey,
   updateRejectCode,
   updateText,
+  type Ask,
   type ReadOutcome,
   type Word,
 } from './model'
@@ -75,6 +81,18 @@ const wordStep = (agentId: string | undefined, word: Word | null): Step => (snap
 const handoffStep = (flag: boolean): Step => snap => applyHandoff(snap, flag)
 
 const backgroundStep = (flag: boolean): Step => snap => applyBackground(snap, flag)
+
+// The ask of a classic.PermissionRequest (askOf), kept in ctx.asks, never in $.state. Run inside update's one-at-a-time
+// section after the word step, so that the ask and its agent's waiting are set together; a changed ask gives a copy of
+// the snapshot, so that a send follows even when the word was waiting already.
+const askStep = (ctx: Ctx, agentId: string | undefined, e: unknown): Step => snap => {
+  const key = askKey(agentId)
+  const ask = askOf(e)
+  const before = ctx.asks.get(key) ?? null
+  if (ask === null) ctx.asks.delete(key)
+  else ctx.asks.set(key, ask)
+  return JSON.stringify(before) === JSON.stringify(ask) ? null : { ...snap }
+}
 
 const titleStep = (title: unknown): Step => snap => (typeof title === 'string' && title !== '' && title !== snap.title ? { ...snap, title } : null)
 
@@ -112,6 +130,9 @@ type Ctx = {
   // The task ids the Monitor tool returned in this process (monitorTaskId), so a Stop counts those tasks and no plugin's
   // own monitors. Kept in module memory, never in $.state, never sent or logged; a reload of the mod forgets them.
   monitorIds: Set<string>
+  // What each waiting agent asks ('' the main thread, else its agentKey), set by askStep and pruned by bump, both in the
+  // one-at-a-time section. Kept in module memory, never in $.state; a reload of the mod forgets them.
+  asks: Map<string, Ask>
 }
 
 // Read-modify-write of the snapshot one at a time: hooks run side by side
@@ -256,12 +277,13 @@ const startWaits = async ($: EngineInterface, ctx: Ctx, results: Result[]): Prom
   }
 }
 
-// The next sequence number, kept in the snapshot
+// The next sequence number, kept in the snapshot; the asks of agents that no longer wait are forgotten against it
 const bump = ($: EngineInterface, ctx: Ctx): Promise<UsageFeedSnap> =>
   serial(ctx, async () => {
     const snap = await getSnap($)
     const next = { ...snap, seq: snap.seq + 1 }
     await $.state.set(SNAP, next)
+    pruneAsks(ctx.asks, next)
     return next
   })
 
@@ -357,10 +379,15 @@ const runUpdate = async ($: EngineInterface, ctx: Ctx, token: string): Promise<v
 const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const snap = await bump($, ctx)
   const nowMs = await $.clock.now()
-  // A background session that Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND is 'bg') is sent as not interactive, as
-  // a claude -p run is: it counts toward the limits and gets no row or bar of its own
+  // A background session that Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND is 'bg') is sent as interactive, with
+  // surface 'daemon', so devTopBars gives it a row marked as the daemon's (mods 1.5.1 and 1.5.2 sent it as not
+  // interactive, with no row)
   const background = (await $.env.get('CLAUDE_CODE_SESSION_KIND')) === 'bg'
-  const interactive = !background && (snap.interactive ?? (await $.session.surfaces()).length > 0)
+  // Where it runs (surfaceOf); the surfaces are read only when the entry point does not say, or session.start was not seen
+  const entrypoint = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+  const surfaces: readonly unknown[] =
+    snap.interactive == null || (entrypoint !== 'cli' && entrypoint !== 'claude-desktop') ? await $.session.surfaces() : []
+  const interactive = background || (snap.interactive ?? surfaces.length > 0)
   const record = buildRecord({
     nowMs,
     sessionId: await $.session.id(),
@@ -371,7 +398,11 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
     title: snap.title,
     effort: snap.effort,
   })
-  const built = buildUpdate(snap, interactive, record, Math.floor(nowMs / 1000), READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result)
+  const nowS = Math.floor(nowMs / 1000)
+  const built = buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, {
+    asks: asksToSend(ctx.asks, snap, nowS),
+    surface: surfaceOf(entrypoint, surfaces, background),
+  })
   const { text, droppedTabs } = updateText(built)
   if (droppedTabs) ctx.tabsDropped += 1
   const results = await sendAll($, ctx, text)
@@ -431,6 +462,7 @@ export const register: Register = (on, options) => {
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
     monitorIds: new Set(),
+    asks: new Map(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -477,7 +509,7 @@ export const register: Register = (on, options) => {
   }).catch((_, e, next) => next(e))
   // Before next: the hooks beneath may wait for the person's answer
   on('classic.PermissionRequest', async ($, e, next) => {
-    await observe($, ctx, steps(effortStep(e), wordStep(agentOf(e), 'waiting')))
+    await observe($, ctx, steps(effortStep(e), wordStep(agentOf(e), 'waiting'), askStep(ctx, agentOf(e), e)))
     return next(e)
 
   }).catch((_, e, next) => next(e))

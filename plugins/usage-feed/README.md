@@ -2,7 +2,7 @@
 
 A Claude Code mod that tells devTopBars (the paid macOS menu-bar app) how much of your Claude Code plan you have used
 and what each of your running sessions is doing. devTopBars shows the 5-hour and weekly limits and one bar per session,
-and a session's state: busy, ask (it waits for your answer), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
+and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
 workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), or handoff (idle, and either its last reply hands
 off to a new session, or past 250,000 tokens of context or 16 hours: time for a new session).
 
@@ -38,7 +38,11 @@ The mod does not run when Claude Code starts with `--safe-mode` or when its sett
 
 Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own folder
 (`~/Library/Containers/com.halfmarblellc.upmonitor/Data/m.sock`; the bundle ID keeps the app's earlier name).
-Nothing it sends leaves your Mac and nothing is written to disk. When devTopBars is not running the mod's attempt is
+It sends only to the app on this Mac and writes nothing to disk. If you turn on the app's switch to send sessions to
+your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
+(Terminal or the desktop app) and its Terminal tab position, its context, cost, duration and prompt-cache figures, your
+usage limits, and each waiting question with its options, or the name of the tool it asks to run, to your own iCloud.
+When devTopBars is not running the mod's attempt is
 refused at once and costs next to nothing.
 
 For each session, about every 10 seconds and at each change:
@@ -59,14 +63,27 @@ For each session, about every 10 seconds and at each change:
   and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh, and
   whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
   (`background`; only yes or no is sent, nothing of the work itself);
-- whether the session is interactive (a `claude -p` run is not, nor is a background session that Claude Code's daemon
-  runs, which the mod tells from `CLAUDE_CODE_SESSION_KIND` being `bg`);
+- whether the session is interactive (a `claude -p` run is not; a background session that Claude Code's daemon
+  runs is, and the mod tells one from `CLAUDE_CODE_SESSION_KIND` being `bg`);
+- where the session runs (`surface`): `terminal`, `desktop` (the Claude desktop app) or `daemon` (a
+  background session that Claude Code's daemon runs), from
+  `CLAUDE_CODE_ENTRYPOINT` or, where that does not say, the session's surfaces; none for a `claude -p` run;
+- while the session or one of its subagents waits for you (`ask`, and `agent_asks` by the subagent's id, eight at most;
+  they can also be sent when another plugin's hook answers for you, below): for a question, each question (four at most,
+  300 characters each), its options' labels (four at most, 80 characters each) and whether it takes several answers, but
+  not its header or the options' descriptions; for a permission, the name of the tool only (80 characters at most),
+  never its command or anything else of its input. It is kept in the mod's memory only, never on disk, and is cleared
+  once the session or subagent no longer waits, or, for a tool you allow, once that tool has finished;
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
 
-It sends no prompt text, no tool input, no transcript and no file contents. It reads Claude's last reply when a turn
-ends only for that yes or no, and keeps nothing of it. When a session ends it sends one message saying so.
+It sends no prompt text, no transcript and no file contents. When a session waits for you, it sends the question and
+its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
+tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
+your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends only for that yes
+or no, and keeps nothing of it. When a session ends it sends one message saying so.
 
 ### Terminal's tab titles
 

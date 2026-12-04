@@ -1,6 +1,18 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
   AGENT_BUSY_MAX_AGE_S,
+  ASK_AGENTS_MAX,
+  ASK_LABEL_MAX,
+  ASK_OPTIONS_MAX,
+  ASK_QUESTION_MAX,
+  ASK_QUESTIONS_MAX,
+  askKey,
+  askOf,
+  asksToSend,
+  cutText,
+  pruneAsks,
+  surfaceOf,
+  type Ask,
   afterClear,
   applyBackground,
   applyHandoff,
@@ -214,7 +226,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.5.2', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.6.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -230,7 +242,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.5.2', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.6.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -591,17 +603,19 @@ test('interactive without session.start and no surface: false', async ($, on) =>
   expect(last(w).interactive).toBe(false)
 })
 
-// A background session Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND=bg) starts interactive and has a surface: it
-// is sent as not interactive all the same, so devTopBars counts it toward the limits and gives it no row
-test('interactive false: a background session (CLAUDE_CODE_SESSION_KIND bg), whatever session.start and the surfaces say', async ($, on) => {
+// A background session Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND=bg) is sent as interactive with surface
+// daemon, so devTopBars gives it a marked row
+test('interactive true: a background session (CLAUDE_CODE_SESSION_KIND bg), whatever session.start and the surfaces say', async ($, on) => {
   const w = wire(on, { surfaces: [{}], home: { HOME: '/home/t', CLAUDE_CODE_SESSION_KIND: 'bg' } })
-  await start($, true)
+  await start($, false)
   await w.clock.settle()
-  expect(last(w).interactive).toBe(false)
+  expect(last(w).interactive).toBe(true)
+  expect(last(w).surface).toBe('daemon')
   expect(last(w).record.session_id).toBe('sess-1')
   await prompt($)
   await w.clock.settle()
-  expect(last(w).interactive).toBe(false)
+  expect(last(w).interactive).toBe(true)
+  expect(last(w).surface).toBe('daemon')
 })
 
 test('interactive true: CLAUDE_CODE_SESSION_KIND other than bg changes nothing', async ($, on) => {
@@ -951,7 +965,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.5.2', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.6.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -1809,4 +1823,317 @@ test('pure: background in the snapshot', () => {
   expect(buildUpdate(set, true, rec, 1).state).toMatchObject({ background: true })
   expect('background' in buildUpdate({ ...set, background: false }, true, rec, 1).state).toBe(false)
   expect('background' in buildUpdate(old, true, rec, 1).state).toBe(false)
+})
+
+// ---------------------------------------------------------------- the ask and the surface
+
+const bytes = (s: string) => new TextEncoder().encode(s).length
+const q = (question: string, labels: string[], multiSelect = false, header = 'HDR-SECRET') => ({
+  question,
+  header,
+  multiSelect,
+  options: labels.map(label => ({ label, description: 'DESC-SECRET' })),
+})
+const askPerm = ($: any, extra: object = {}) => perm($, { tool_name: 'AskUserQuestion', tool_input: { questions: [q('Which one?', ['A', 'B'])] }, ...extra })
+const ASKED: Ask = { kind: 'question', questions: [{ question: 'Which one?', options: ['A', 'B'], multi: false }] }
+const recOf = () => buildRecord({ nowMs: NOW, sessionId: 's', root: '/r/x', model: 'm', version: 'v', usage: { startedAt: NOW, context: { window: 1 }, rateLimits: [] }, title: null, effort: null })
+
+test('ask pure: a permission sends the tool name only, never its input', () => {
+  const a = askOf({ tool_name: 'Bash', tool_input: { command: 'curl -H "token: CMD-SECRET" x', description: 'd' } })
+  expect(a).toEqual({ kind: 'permission', tool: 'Bash' })
+  expect(JSON.stringify(a)).not.toContain('CMD-SECRET')
+  expect(askOf({ tool_name: 'mcp__' + 'x'.repeat(100) })).toEqual({ kind: 'permission', tool: 'mcp__' + 'x'.repeat(ASK_LABEL_MAX - 6) + '…' })
+  expect(askOf({ tool_input: {} })).toBe(null)
+  expect(askOf({ tool_name: '' })).toBe(null)
+  expect(askOf(null)).toBe(null)
+})
+
+test('ask pure: a question keeps 4 questions of 4 options, each text cut with "…"; no header or description', () => {
+  const long = 'q'.repeat(ASK_QUESTION_MAX + 1)
+  const label = 'l'.repeat(ASK_LABEL_MAX + 1)
+  const five = ['1', '2', '3', '4', '5']
+  const a = askOf({
+    tool_name: 'AskUserQuestion',
+    tool_input: { questions: [q(long, [label, ...five], true), q('b', five), q('c', []), q('d', ['x']), q('e', ['y'])] },
+  })
+  expect(a?.kind).toBe('question')
+  if (a?.kind !== 'question') return
+  expect(a.questions.length).toBe(ASK_QUESTIONS_MAX)
+  expect(a.questions.map(x => x.question)).toEqual(['q'.repeat(ASK_QUESTION_MAX - 1) + '…', 'b', 'c', 'd'])
+  expect(a.questions[0]!.question.length).toBe(ASK_QUESTION_MAX)
+  expect(a.questions[0]!.options).toEqual(['l'.repeat(ASK_LABEL_MAX - 1) + '…', '1', '2', '3'])
+  expect(a.questions[1]!.options.length).toBe(ASK_OPTIONS_MAX)
+  expect(a.questions[0]!.multi).toBe(true)
+  expect(a.questions[1]!.multi).toBe(false)
+  expect(JSON.stringify(a)).not.toContain('SECRET')
+  // a question at its bound is kept whole
+  expect(askOf({ tool_name: 'AskUserQuestion', tool_input: { questions: [q('q'.repeat(ASK_QUESTION_MAX), [])] } })).toEqual({
+    kind: 'question',
+    questions: [{ question: 'q'.repeat(ASK_QUESTION_MAX), options: [], multi: false }],
+  })
+})
+
+test('ask pure: malformed question input gives a question with what is valid, or none', () => {
+  expect(askOf({ tool_name: 'AskUserQuestion' })).toEqual({ kind: 'question', questions: [] })
+  expect(askOf({ tool_name: 'AskUserQuestion', tool_input: 'x' })).toEqual({ kind: 'question', questions: [] })
+  expect(askOf({ tool_name: 'AskUserQuestion', tool_input: { questions: [null, 3, { question: 7 }, { question: 'ok', options: [null, { label: 2 }, { label: 'L' }] }] } })).toEqual({
+    kind: 'question',
+    questions: [{ question: 'ok', options: ['L'], multi: false }],
+  })
+})
+
+test('ask pure: cutText never cuts through a surrogate pair, and a lone half becomes U+FFFD', () => {
+  const s = 'a'.repeat(ASK_QUESTION_MAX - 2) + '😀'.repeat(5)
+  const c = cutText(s, ASK_QUESTION_MAX)
+  expect(c).toBe('a'.repeat(ASK_QUESTION_MAX - 2) + '…')
+  expect(cutText('😀'.repeat(3), 6)).toBe('😀😀😀')
+  expect(cutText('x\ud83dy\ude00', 10)).toBe('x�y�')
+  expect(JSON.stringify(cutText('\ud83d', 5))).toBe('"�"')
+})
+
+test('ask pure: pruneAsks forgets an ask whose agent no longer waits; asksToSend gives the waiting ones, 8 agents at most', () => {
+  const p: Ask = { kind: 'permission', tool: 'Bash' }
+  const asks = new Map<string, Ask>([['', p], ['a1', p], ['a2', p], ['gone', p]])
+  const snap = { ...emptySnap(), main: 'busy 5', agents: { a1: 'waiting 5', a2: 'busy 5' } }
+  pruneAsks(asks, snap)
+  expect([...asks.keys()]).toEqual(['a1'])
+  expect(asksToSend(asks, snap, 10)).toEqual({ main: null, agents: { a1: p } })
+  const many = new Map<string, Ask>([['', p]])
+  const agents: Record<string, string> = {}
+  for (let i = 0; i < 12; i++) {
+    many.set(`a${i}`, p)
+    agents[`a${i}`] = `waiting ${100 + i}`
+  }
+  const sent = asksToSend(many, { ...emptySnap(), main: 'waiting 1', agents }, 200)
+  expect(sent.main).toEqual(p)
+  expect(Object.keys(sent.agents).length).toBe(ASK_AGENTS_MAX)
+  expect(Object.keys(sent.agents)).toContain('a11')
+  expect(Object.keys(sent.agents)).not.toContain('a0')
+  expect(askKey(undefined)).toBe('')
+  expect(askKey('ag1')).toBe('ag1')
+  expect(askKey('x@team')).toBe(agentKey('x@team'))
+})
+
+test('surface pure: the entry point first, then the surfaces; daemon in the background, none for claude -p', () => {
+  expect(surfaceOf('claude-desktop', [], false)).toBe('desktop')
+  expect(surfaceOf('cli', [], false)).toBe('terminal')
+  expect(surfaceOf('sdk-cli', [], false)).toBe(null)
+  expect(surfaceOf(undefined, ['desktop'], false)).toBe('desktop')
+  expect(surfaceOf(undefined, ['terminal'], false)).toBe('terminal')
+  expect(surfaceOf(undefined, [{}], false)).toBe(null)
+  expect(surfaceOf('claude-desktop', ['desktop'], true)).toBe('daemon')
+  expect(surfaceOf('cli', ['terminal'], true)).toBe('daemon')
+  // the entry point wins over the surfaces
+  expect(surfaceOf('cli', ['desktop'], false)).toBe('terminal')
+  expect(surfaceOf('claude-desktop', ['terminal'], false)).toBe('desktop')
+})
+
+test('ask body: a 4-question, 4-option ask with every text at its bound, in 3-byte characters, is sent whole under 16 KiB', () => {
+  const big = askOf({
+    tool_name: 'AskUserQuestion',
+    tool_input: { questions: Array.from({ length: 4 }, () => q('字'.repeat(ASK_QUESTION_MAX + 50), Array.from({ length: 4 }, () => '字'.repeat(ASK_LABEL_MAX + 50)), true)) },
+  })!
+  const u = buildUpdate({ ...emptySnap(), seq: 1, main: 'waiting 1' }, true, recOf(), 1, true, null, null, { asks: { main: big, agents: {} }, surface: 'desktop' })
+  const t = updateText(u)
+  expect(bytes(t.text)).toBeLessThanOrEqual(16_000)
+  expect(JSON.parse(t.text).state.ask).toEqual(big)
+  expect(JSON.parse(t.text).surface).toBe('desktop')
+})
+
+test('ask body: past 16,000 bytes, tabs go first, then the subagents\' asks, then the question\'s text', () => {
+  // control characters: each is sent as \u00XX, 6 bytes
+  const heavy = (n: number) => '\u0001'.repeat(n)
+  const worst = askOf({
+    tool_name: 'AskUserQuestion',
+    tool_input: { questions: Array.from({ length: 4 }, () => q(heavy(ASK_QUESTION_MAX), Array.from({ length: 4 }, () => heavy(ASK_LABEL_MAX)))) },
+  })!
+  const small: Ask = { kind: 'question', questions: [{ question: 'Which?', options: ['A'], multi: false }] }
+  const snap = { ...emptySnap(), seq: 1, main: 'waiting 1' }
+  const bigTabs = { read_at: 5, windows: Array.from({ length: 16 }, () => Array.from({ length: 3 }, () => ({ n: '字'.repeat(80), f: '字'.repeat(80) }))) }
+  // 1. tabs alone over: tabs go, the asks stay
+  const a = updateText(buildUpdate(snap, true, recOf(), 1, true, bigTabs, null, { asks: { main: small, agents: { a1: small } } }))
+  expect(a.droppedTabs).toBe(true)
+  expect(JSON.parse(a.text).state).toMatchObject({ ask: small, agent_asks: { a1: small } })
+  // 2. the subagents' asks over: they go, the main ask stays whole
+  const agents = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`a${i}`, worst]))
+  const b = updateText(buildUpdate(snap, true, recOf(), 1, true, null, null, { asks: { main: small, agents } }))
+  expect(b.droppedTabs).toBe(false)
+  expect(JSON.parse(b.text).state.ask).toEqual(small)
+  expect(JSON.parse(b.text).state).not.toHaveProperty('agent_asks')
+  expect(bytes(b.text)).toBeLessThanOrEqual(16_000)
+  // 3. the worst main ask alone fits (6-byte escapes in every text); with 64 agents of 64-character keys it is over, and
+  // is sent as a question with no questions; a permission is never cut
+  const alone = updateText(buildUpdate(snap, true, recOf(), 1, false, null, null, { asks: { main: worst, agents: {} } }))
+  expect(JSON.parse(alone.text).state.ask).toEqual(worst)
+  const crowd = { ...snap, agents: Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`${'k'.repeat(62)}${String(i).padStart(2, '0')}`, 'busy 1'])) }
+  expect(bytes(JSON.stringify(buildUpdate(crowd, true, recOf(), 1, false, null, null, { asks: { main: worst, agents: {} } })))).toBeGreaterThan(16_000)
+  const c = updateText(buildUpdate(crowd, true, recOf(), 1, false, null, null, { asks: { main: worst, agents: {} } }))
+  expect(JSON.parse(c.text).state.ask).toEqual({ kind: 'question', questions: [] })
+  expect(bytes(c.text)).toBeLessThanOrEqual(16_000)
+  const perm1: Ask = { kind: 'permission', tool: 'Bash' }
+  const d = updateText(buildUpdate(snap, true, recOf(), 1, true, bigTabs, null, { asks: { main: perm1, agents } }))
+  expect(JSON.parse(d.text).state.ask).toEqual(perm1)
+  // 4. still over after every drop (a long session name): the last step keeps a permission whole
+  const longRec = buildRecord({ nowMs: NOW, sessionId: 's', root: '/r/x', model: 'm', version: 'v', usage: { startedAt: NOW, context: { window: 1 }, rateLimits: [] }, title: 'n'.repeat(17_000), effort: null })
+  const e = updateText(buildUpdate(snap, true, longRec, 1, false, null, null, { asks: { main: perm1, agents } }))
+  expect(JSON.parse(e.text).state.ask).toEqual(perm1)
+  expect(JSON.parse(e.text).state).not.toHaveProperty('agent_asks')
+  expect(JSON.parse(updateText(buildUpdate(snap, true, longRec, 1, false, null, null, { asks: { main: worst, agents: {} } })).text).state.ask).toEqual({ kind: 'question', questions: [] })
+})
+
+test('ask: a prompt that names no tool, after one that set an ask, leaves no ask while still waiting', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await askPerm($)
+  await w.clock.settle()
+  expect(last(w).state.ask).toEqual(ASKED)
+  await perm($, { tool_name: undefined })
+  await w.clock.settle()
+  expect(word(last(w).state.main)).toBe('waiting')
+  expect(last(w).state.ask).toBe(null)
+})
+
+test('ask: every update carries state.ask, null when none waits; agent_asks only when a subagent has one', () => {
+  const u = buildUpdate({ ...emptySnap(), seq: 1 }, true, recOf(), 1)
+  expect(u.state.ask).toBe(null)
+  expect(u.state).not.toHaveProperty('agent_asks')
+  expect(u).not.toHaveProperty('surface')
+})
+
+test('ask: the main thread\'s question is sent while it waits, and cleared by each event that moves it', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  const clears: [string, () => Promise<unknown>][] = [
+    ['PostToolUse', () => tool($)],
+    ['PostToolUseFailure', () => toolFail($)],
+    ['UserPromptSubmit', () => prompt($)],
+    ['Stop', () => stop($)],
+    ['StopFailure', () => stopFail($)],
+    ['turn.complete', () => turn($)],
+  ]
+  for (const [name, clear] of clears) {
+    await askPerm($)
+    await w.clock.settle()
+    expect([name, word(last(w).state.main), last(w).state.ask]).toEqual([name, 'waiting', ASKED])
+    await clear()
+    await w.clock.settle()
+    expect([name, word(last(w).state.main) === 'waiting', last(w).state.ask]).toEqual([name, false, null])
+  }
+})
+
+test('ask: a subagent\'s ask is sent under its key, and cleared by each event that moves it or ends it', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  const clears: [string, () => Promise<unknown>][] = [
+    ['PostToolUse', () => tool($, { agent_id: 'ag1' })],
+    ['PostToolUseFailure', () => toolFail($, { agent_id: 'ag1' })],
+    ['SubagentStart', () => subStart($, 'ag1')],
+    ['SubagentStop', () => subStop($, 'ag1')],
+    ['turn.complete', () => turn($, { agentId: 'ag1' })],
+  ]
+  for (const [name, clear] of clears) {
+    await subStart($, 'ag1')
+    await askPerm($, { agent_id: 'ag1' })
+    await w.clock.settle()
+    expect([name, word(last(w).state.agents.ag1), last(w).state.agent_asks, last(w).state.ask]).toEqual([name, 'waiting', { ag1: ASKED }, null])
+    await clear()
+    await w.clock.settle()
+    expect([name, last(w).state.agent_asks]).toEqual([name, undefined])
+  }
+})
+
+test('ask: a second prompt while already waiting sends the new ask; a permission sends the tool name only', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await askPerm($)
+  await w.clock.settle()
+  const n = w.sent.length
+  await perm($, { tool_name: 'Bash', tool_input: { command: 'echo CMD-SECRET' } })
+  await w.clock.settle()
+  expect(w.sent.length).toBe(n + 1)
+  expect(last(w).state.ask).toEqual({ kind: 'permission', tool: 'Bash' })
+  expect(JSON.stringify(w.sent.map(s => s.body))).not.toContain('CMD-SECRET')
+  // the same ask again changes nothing and sends nothing
+  await perm($, { tool_name: 'Bash', tool_input: { command: 'echo other' } })
+  await w.clock.settle()
+  expect(w.sent.length).toBe(n + 1)
+})
+
+test('ask: the question\'s text is never written to $.state', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await perm($, { tool_name: 'AskUserQuestion', tool_input: { questions: [q('Q-SECRET?', ['L-SECRET'])] } })
+  await w.clock.settle()
+  expect(JSON.stringify(last(w).state.ask)).toContain('Q-SECRET')
+  expect(JSON.stringify(w.saved)).not.toContain('SECRET')
+  expect(w.saved.main.split(' ')[0]).toBe('waiting')
+})
+
+test('ask: the heartbeat keeps sending the ask while it waits', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await askPerm($)
+  await w.clock.settle()
+  const n = w.sent.length
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  expect(w.sent.length).toBe(n + 1)
+  expect(last(w).state.ask).toEqual(ASKED)
+})
+
+test('surface: desktop, terminal or absent, from CLAUDE_CODE_ENTRYPOINT; interactive is unchanged', async ($, on) => {
+  const w = wire(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } })
+  await start($, false)
+  await w.clock.settle()
+  expect(last(w).surface).toBe('desktop')
+  expect(last(w).interactive).toBe(false)
+  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
+})
+
+test('surface: terminal for cli', async ($, on) => {
+  const w = wire(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'cli' } })
+  await start($)
+  await w.clock.settle()
+  expect(last(w).surface).toBe('terminal')
+})
+
+test('surface: none for claude -p (sdk-cli)', async ($, on) => {
+  const w = wire(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' } })
+  await start($, false)
+  await w.clock.settle()
+  expect(last(w)).not.toHaveProperty('surface')
+})
+
+test('surface: daemon for a background session, whatever the entry point', async ($, on) => {
+  const w = wire(on, { surfaces: ['terminal'], home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_SESSION_KIND: 'bg' } })
+  await start($)
+  await w.clock.settle()
+  expect(last(w).surface).toBe('daemon')
+  expect(last(w).interactive).toBe(true)
+})
+
+test('surface: daemon for a background session with no entry point and no surfaces', async ($, on) => {
+  const w = wire(on, { surfaces: [], home: { HOME: '/home/t', CLAUDE_CODE_SESSION_KIND: 'bg' } })
+  await prompt($)
+  await w.clock.settle()
+  expect(last(w).surface).toBe('daemon')
+  expect(last(w).interactive).toBe(true)
+  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
+})
+
+test('surface: from the surfaces when there is no entry point (a desktop session after its attach)', async ($, on) => {
+  const w = wire(on, { surfaces: ['desktop'] })
+  await start($, false)
+  await w.clock.settle()
+  expect(last(w).surface).toBe('desktop')
+})
+
+// A snapshot saved without `interactive` (undefined, not null): the surfaces are read, as for null
+test('surface: a saved snapshot without interactive reads the surfaces, whatever the entry point', async ($, on) => {
+  const { interactive: _i, ...old } = emptySnap()
+  const w = wire(on, { surfaces: ['terminal'], seed: old, home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'cli' } })
+  await prompt($)
+  await w.clock.settle()
+  expect(last(w).interactive).toBe(true)
+  expect(last(w).surface).toBe('terminal')
 })

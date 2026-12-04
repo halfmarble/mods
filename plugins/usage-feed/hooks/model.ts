@@ -4,7 +4,7 @@ import type { UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.5.2'
+export const MOD_VERSION = '1.6.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -34,8 +34,15 @@ export const UPDATE_MARKETPLACE_ARGV = ['claude', 'plugin', 'marketplace', 'upda
 export const UPDATE_PLUGIN_ARGV = ['claude', 'plugin', 'update', 'usage-feed@halfmarble', '--json']
 export const VERSION_MAX_BYTES = 32
 export const FAILURE_CODE_MAX_BYTES = 32
-// A body with tabs over this is sent without them
+// A body over this is sent without tabs, then without the subagents' asks, then without the questions' text
 export const BODY_TABS_MAX_BYTES = 16000
+// A waiting question or permission (`ask`): at most 4 questions of 4 options each, a question cut to 300 UTF-16 units,
+// an option's label and a tool's name to 80, each cut ending in "…"; at most 8 subagents' asks in one update
+export const ASK_QUESTIONS_MAX = 4
+export const ASK_OPTIONS_MAX = 4
+export const ASK_QUESTION_MAX = 300
+export const ASK_LABEL_MAX = 80
+export const ASK_AGENTS_MAX = 8
 // Claude Code's status marks in a tab title, each followed by a space
 export const TAB_MARKS = ['\u2733', '\u25d0', '\u25d1']
 // Each window's tab titles joined by the unit separator, one window to a line; a window with no tab group (one tab)
@@ -306,7 +313,9 @@ export const buildRecord = (r: RecordIn) => {
 
 // readsTabs: this mod can be asked to read Terminal's tab bar (true in every update). tabs: the reader's latest reading,
 // none for a non-reader. can_update: this mod can run an update when devTopBars sends a token (every update). updateResult:
-// the outcome of the run that token started, kept in every update after it.
+// the outcome of the run that token started, kept in every update after it. extra.surface: where the session runs, sent
+// only when known. extra.asks: state.ask, the main thread's ask or null in every update, and state.agent_asks, only when
+// a subagent has one.
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -315,6 +324,7 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
+  extra: { asks?: SentAsks; surface?: Surface | null } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
@@ -323,24 +333,134 @@ export const buildUpdate = (
   ...(readsTabs ? { reads_tabs: true as const } : {}),
   can_update: true as const,
   interactive,
+  ...(extra.surface != null ? { surface: extra.surface } : {}),
   record,
-  state: { main: snap.main, agents: agentsToSend(snap.agents, nowS), ...(snap.handoff === true ? { handoff: true as const } : {}), ...(snap.background === true ? { background: true as const } : {}) },
+  state: {
+    main: snap.main,
+    agents: agentsToSend(snap.agents, nowS),
+    ask: extra.asks?.main ?? null,
+    ...(extra.asks !== undefined && Object.keys(extra.asks.agents).length > 0 ? { agent_asks: extra.asks.agents } : {}),
+    ...(snap.handoff === true ? { handoff: true as const } : {}),
+    ...(snap.background === true ? { background: true as const } : {}),
+  },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
 })
 
-// The text to post: without tabs, and counted by the caller, when it would pass 16,000 bytes with them
+// The text to post. Past 16,000 bytes: without tabs (counted by the caller), then without the subagents' asks, then
+// with the main thread's question sent with no questions; a permission's tool name stays.
 export const updateText = (u: ReturnType<typeof buildUpdate>): { text: string; droppedTabs: boolean } => {
+  const fits = (t: string): boolean => utf8(t).length <= BODY_TABS_MAX_BYTES
   const text = JSON.stringify(u)
-  if (u.tabs === undefined || utf8(text).length <= BODY_TABS_MAX_BYTES) return { text, droppedTabs: false }
+  if (fits(text)) return { text, droppedTabs: false }
   const { tabs: _t, ...rest } = u
-  return { text: JSON.stringify(rest), droppedTabs: true }
+  const droppedTabs = u.tabs !== undefined
+  const noTabs = JSON.stringify(rest)
+  if (fits(noTabs)) return { text: noTabs, droppedTabs }
+  const { agent_asks: _a, ...state } = rest.state
+  const noAgentAsks = { ...rest, state }
+  const fewer = JSON.stringify(noAgentAsks)
+  if (fits(fewer)) return { text: fewer, droppedTabs }
+  const ask: Ask | null = state.ask?.kind === 'question' ? { kind: 'question', questions: [] } : state.ask
+  return { text: JSON.stringify({ ...noAgentAsks, state: { ...state, ask } }), droppedTabs }
 }
 
 export const buildEnd = (seq: number, sessionId: string) => ({ v: WIRE_VERSION, kind: 'end' as const, seq, mod: MOD_VERSION, session_id: sessionId })
 
 // The session's snapshot after /clear or a resume: the same process under a new id, main idle, no agents, no name
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false })
+
+// ---------------------------------------------------------------- what a waiting session asks, and where it runs
+
+export type AskQuestion = { question: string; options: string[]; multi: boolean }
+// A question (AskUserQuestion: its questions, their options' labels and whether each takes several answers; headers and
+// descriptions left out) or a permission (the tool's name only: no command and nothing else of the tool's input)
+export type Ask = { kind: 'question'; questions: AskQuestion[] } | { kind: 'permission'; tool: string }
+// The asks an update carries: the main thread's, and waiting subagents' by agentKey
+export type SentAsks = { main: Ask | null; agents: Record<string, Ask> }
+export type Surface = 'terminal' | 'desktop' | 'daemon'
+
+// A lone surrogate half would be sent as "\ud83d", which the app's JSON parser refuses, and with it the whole update:
+// each becomes U+FFFD
+const wellFormed = (s: string): string => s.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '�')
+
+// At most max UTF-16 units; a longer text is cut, never through a surrogate pair, and ends in "…"
+export const cutText = (s: string, max: number): string => {
+  const w = wellFormed(s)
+  if (w.length <= max) return w
+  let end = max - 1
+  const c = w.charCodeAt(end - 1)
+  if (c >= 0xd800 && c <= 0xdbff) end -= 1
+  return `${w.slice(0, end)}…`
+}
+
+// The ask of a classic.PermissionRequest event, bounded; null when it names no tool. Only these fields are read.
+export const askOf = (e: unknown): Ask | null => {
+  if (typeof e !== 'object' || e === null) return null
+  const { tool_name, tool_input } = e as { tool_name?: unknown; tool_input?: unknown }
+  if (typeof tool_name !== 'string' || tool_name === '') return null
+  if (tool_name !== 'AskUserQuestion') return { kind: 'permission', tool: cutText(tool_name, ASK_LABEL_MAX) }
+  const all = typeof tool_input === 'object' && tool_input !== null ? (tool_input as { questions?: unknown }).questions : undefined
+  const questions: AskQuestion[] = []
+  if (Array.isArray(all)) {
+    for (const q of all) {
+      if (questions.length >= ASK_QUESTIONS_MAX) break
+      if (typeof q !== 'object' || q === null) continue
+      const { question, options, multiSelect } = q as { question?: unknown; options?: unknown; multiSelect?: unknown }
+      if (typeof question !== 'string') continue
+      const labels: string[] = []
+      if (Array.isArray(options)) {
+        for (const o of options) {
+          if (labels.length >= ASK_OPTIONS_MAX) break
+          const label = typeof o === 'object' && o !== null ? (o as { label?: unknown }).label : undefined
+          if (typeof label === 'string') labels.push(cutText(label, ASK_LABEL_MAX))
+        }
+      }
+      questions.push({ question: cutText(question, ASK_QUESTION_MAX), options: labels, multi: multiSelect === true })
+    }
+  }
+  return { kind: 'question', questions }
+}
+
+// The key an ask is kept under: '' for the main thread (agentKey never gives ''), else the agent's key
+export const askKey = (agentId: string | undefined): string => (agentId === undefined || agentId === '' ? '' : agentKey(agentId))
+
+// Forget, in place, every ask whose agent no longer waits in this snapshot: an ask is cleared by whatever moves its
+// agent's word away from waiting, or removes the agent
+export const pruneAsks = (asks: Map<string, Ask>, snap: UsageFeedSnap): void => {
+  for (const k of [...asks.keys()]) {
+    if (wordOf(k === '' ? snap.main : snap.agents[k]) !== 'waiting') asks.delete(k)
+  }
+}
+
+// The asks an update carries: the main thread's while it waits, and those of at most 8 waiting subagents among the
+// agents the update sends, latest first
+export const asksToSend = (asks: ReadonlyMap<string, Ask>, snap: UsageFeedSnap, nowS: number): SentAsks => {
+  const main = wordOf(snap.main) === 'waiting' ? (asks.get('') ?? null) : null
+  const agents: Record<string, Ask> = {}
+  let n = 0
+  for (const [key, line] of Object.entries(agentsToSend(snap.agents, nowS))) {
+    if (n >= ASK_AGENTS_MAX) break
+    const a = asks.get(key)
+    if (wordOf(line) !== 'waiting' || a === undefined) continue
+    agents[key] = a
+    n += 1
+  }
+  return { main, agents }
+}
+
+// Where the session runs: from CLAUDE_CODE_ENTRYPOINT ('claude-desktop' in the desktop app, 'cli' in a terminal,
+// 'sdk-cli' for claude -p: measured on Claude Code 2.1.334 and 2.1.335), else from the session's surfaces; 'daemon' for a
+// background session that Claude Code's daemon runs (CLAUDE_CODE_SESSION_KIND bg), whatever the entry point; none for any
+// other kind
+export const surfaceOf = (entrypoint: unknown, surfaces: readonly unknown[], background: boolean): Surface | null => {
+  if (background) return 'daemon'
+  if (entrypoint === 'claude-desktop') return 'desktop'
+  if (entrypoint === 'cli') return 'terminal'
+  if (surfaces.includes('desktop')) return 'desktop'
+  if (surfaces.includes('terminal')) return 'terminal'
+  return null
+}
 
 // ---------------------------------------------------------------- Terminal's tab bar
 
