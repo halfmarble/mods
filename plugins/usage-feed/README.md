@@ -70,10 +70,13 @@ For each session, about every 10 seconds and at each change:
   `CLAUDE_CODE_ENTRYPOINT` or, where that does not say, the session's surfaces; none for a `claude -p` run;
 - while the session or one of its subagents waits for you (`ask`, and `agent_asks` by the subagent's id, eight at most;
   they can also be sent when another plugin's hook answers for you, below): for a question, each question (four at most,
-  300 characters each), its options' labels (four at most, 80 characters each) and whether it takes several answers, but
+  2,000 UTF-16 code units each, an emoji counting two, or 300 for a devTopBars that has not said it takes more, as
+  described below), its options' labels (four at most, 80 characters each) and whether it takes several answers, but
   not its header or the options' descriptions; for a permission, the name of the tool only (80 characters at most),
   never its command or anything else of its input. It is kept in the mod's memory only, never on disk, and is cleared
   once the session or subagent no longer waits, or, for a tool you allow, once that tool has finished;
+- for the main session's question that can be answered from your iPhone (below), and only to a devTopBars that said
+  `"asks": 3`, an id of 16 hex digits the mod makes for that question; it is kept in the mod's memory only;
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
@@ -85,13 +88,32 @@ your permission, so when another plugin's hook answers that request for you, the
 session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends only for that yes
 or no, and keeps nothing of it. When a session ends it sends one message saying so.
 
+### Long questions
+
+The mod keeps a question up to 2,000 UTF-16 code units (an emoji counts two) and cuts a longer one, ending it with
+"…", never through the middle of a character's pair of units. It sends all of that only to a devTopBars that has said
+it takes it: its reply to the mod's update then says `"asks": 2` (or a larger whole number). Until a reply says so, and
+after any reply that does not (a missing field, any other value, an error, a refusal or no answer), the mod sends that
+devTopBars each question cut to 300 code units and keeps the message under 16,000 bytes, as earlier versions of the mod
+did, so an older devTopBars loses nothing it could read. A devTopBars that takes the longer text allows a message of up
+to 64,000 bytes. The mod keeps one answer per devTopBars, so with extra bundle IDs set, each gets the text its own reply
+asked for. A question that is waiting when a devTopBars first says it takes more is sent to it again at once, whole.
+One case differs: while the mod waits for your answer from your iPhone (below), an update that got an error, a refusal
+or no answer does not shorten the next one: for as long as the waiting lasts, that devTopBars still gets the question
+whole.
+
+A message that is still over its limit is shortened in this order, until it fits: the tab titles are left out; the
+subagents' questions are cut to 300 code units; the subagents' asks are left out; the main session's questions are cut to
+one shared length, the longest that fits; last, its questions are sent empty. A permission's tool name is never cut
+beyond its 80 characters.
+
 ### Terminal's tab titles
 
 Only while devTopBars asks for it, the mod reads the titles of Terminal's tabs, so that devTopBars can list your sessions
 in the order of Terminal's tab bar. devTopBars asks only when its switch "Sessions in Terminal's tab order" (in its
 "Usage feed setup" window, which Settings' button "Usage feed setup…" opens; off by default) is on, and then of one
 session at a time: the one whose tab opened first. It asks in the reply to the mod's own update, `{"tabs":true}`;
-every other reply is `{}`, and a session that is not asked reads nothing. Every update says `"reads_tabs": true`, so
+every other reply says nothing about tabs (`{}`, or other fields only, such as `"wait": true` and `"asks": 2`, above), and a session that is not asked reads nothing. Every update says `"reads_tabs": true`, so
 that devTopBars knows which sessions can be asked.
 
 While asked, the mod runs `/usr/bin/osascript` about every 2 seconds, with a 1.5 second limit, one run at a time, and
@@ -118,7 +140,8 @@ are sent, in the asked session's updates, as:
 `read_at` is the time of the read, in seconds; `windows` lists each window's tabs, left to right. The third title is not
 a Claude Code tab and is not sent. Names and folder names are cut to 80 UTF-16 code units (an emoji counts two), never
 through the middle of a character's pair of units, and at most 16 windows and 48 tabs
-are sent; an update that would pass 16,000 bytes with the tabs goes without them. A read that finds no Terminal window
+are sent; an update that would pass its size limit (16,000 bytes, or 64,000 for a devTopBars that takes long questions,
+above) with the tabs goes without them. A read that finds no Terminal window
 on the current desktop keeps the last reading.
 
 When a read fails, `tabs` says so instead of windows, and the next reads come every 30 seconds until one works:
@@ -207,9 +230,61 @@ Of the commands' output the mod keeps only a result and sends it, in every updat
 is left out. No other text of the output is stored, sent or logged. A session that already runs keeps its old version
 until you restart it; the update takes effect in new sessions and after a restart.
 
-The mod only observes: it passes every event on as it received it and never answers a permission or changes a prompt.
-It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env` and, for the tab
-titles, the update and the click above, `$.process.run`.
+Apart from the one case in "Answering a question from your iPhone" below, the mod only observes: it passes every event
+on as it received it and never answers a permission or changes a prompt. It reads and writes no file itself, and calls
+only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env` and, for the tab titles, the update and the click above,
+`$.process.run`.
+
+## Answering a question from your iPhone
+
+Since 1.8.0 the mod's permission-request hook can answer one kind of request: a question Claude Code asks you with its
+question tool (AskUserQuestion), with the options you tapped on your iPhone. It does so only when all of these hold:
+
+- the question is the main session's own, not a subagent's;
+- the session runs in a terminal (`surface` is `terminal`, above) on Claude Code 2.1.337 or later;
+- devTopBars' switch "Answer questions from your iPhone" is on (off by default; it needs the switch that sends your
+  sessions to your iPhone), and devTopBars says so in its reply to the mod's update with `"asks": 3`;
+- every question has a non-empty text and one to four options, each with a non-empty text label, there are at most four questions, no two questions
+  have the same text, and a question that takes several answers has no option whose label contains a comma and a space.
+
+A permission to run a tool is never answered, and no free text is: only the options of a question.
+
+The hook first lets the hooks beneath it run, as usual. If one of them answered, the mod does not wait, and takes the
+id off the question in what it sends next. If none of them answered, it asks devTopBars for your answer with
+`GET /v1/answer/<id>`, where `<id>` is 16 hex digits the mod makes for that question (it sends the id to devTopBars with
+the question, and only to a devTopBars that said `"asks": 3`). devTopBars holds each request up to 25 seconds and
+answers `{}` (the mod asks again), `{"gone":true}` (devTopBars no longer takes an answer for that question) or
+`{"pick":[[1],[0,2]]}`, one list of option numbers for each question. The mod waits like this for as long as the
+question is open and for two hours at most. A refusal, an error, a reply it cannot read, `{"gone":true}` or an empty
+`{}` that comes back within a second ends the waiting. When the waiting ends like this, or after the two hours, while
+the question is still open, the mod takes the id off the question in what it sends next, so that devTopBars stops
+offering the question for an answer; it can still be answered in the terminal.
+
+While the mod waits, every update it sends to that devTopBars carries the question with its id, also after an update
+that got an error, a refusal or no answer: one update that fails does not end the waiting. Only a reply from that
+devTopBars that no longer says `"asks": 3` takes the id off the next update.
+
+- **The terminal stays usable and the first answer wins.** Claude Code shows its own question dialog the whole time. If
+  you answer there, that answer is used, and the mod stops waiting when the question's tool finishes or fails, the
+  turn ends (an Escape included), the session ends, or a new question comes. An answer from the phone that arrives after
+  that is dropped and never used.
+- **Only option numbers travel from the phone.** The mod maps them back to the labels of the question's own options, as
+  Claude Code gave them to the mod (not the cut texts it sent to devTopBars, which are shorter), and returns them as
+  that question's answers. A pick that does not fit the question (a wrong number of questions or picks, a number out of
+  range, picks out of order or repeated) is not used, and the question stays with the terminal.
+- It adds no file, no setting and no other network use: the same socket as above.
+
+
+## Changes
+
+- **1.8.0**, the first version here since 1.6.0:
+  - answers a main-session question from your iPhone when devTopBars' switch "Answer questions from your iPhone" is on
+    (above). The permission-request hook now waits for that answer; every other hook is unchanged;
+  - sends a question whole, up to 2,000 UTF-16 code units, in a message of up to 64,000 bytes, to a devTopBars whose
+    reply says `"asks": 2` or more ("Long questions", above); 1.6.0 cut every question to 300 and kept every message
+    under 16,000 bytes;
+  - to a devTopBars whose reply says nothing of `"asks"`, sends each question cut to 300 code units in a message under
+    16,000 bytes, as 1.6.0 did.
 
 ## Options
 

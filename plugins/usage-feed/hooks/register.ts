@@ -1,10 +1,15 @@
 // usage-feed: keeps each Claude Code session's state from its events and sends it, with the plan's usage, to
-// devTopBars over a Unix socket inside devTopBars' own folder. Every hook only observes: it records what it saw and
-// returns what the hooks beneath returned. The classic hooks carry a `.catch` that only passes the event on, so one
-// that fails (or overruns its time) leaves the event as the hooks beneath made it; the others are not gating.
+// devTopBars over a Unix socket inside devTopBars' own folder. Every hook observes: it records what it saw and returns
+// what the hooks beneath returned; the one exception is classic.PermissionRequest, which may answer a main-thread
+// AskUserQuestion with the option numbers devTopBars brings from the phone (the wait loop in that hook). The classic
+// hooks carry a `.catch` that only passes the event on, so one that fails (or overruns its time) leaves the event as the
+// hooks beneath made it; the others are not gating.
+// `$` is used only as `$.noun.method(...)` at a call site in the answering code: Claude Code 2.1.337 refused a module that
+// passed `$` on or read it as a value (the older helpers below that take `$` load as they are).
 import type { Register, EngineInterface } from 'claude-code'
 import type { UsageFeedSnap } from '../types'
 import {
+  ANSWER_FETCH_TIMEOUT_MS,
   HEARTBEAT_MS,
   SELECT_TIMEOUT_MS,
   SEND_TIMEOUT_MS,
@@ -18,12 +23,19 @@ import {
   UPDATE_PLUGIN_ARGV,
   UPDATE_TIMEOUT_MS,
   WAIT_RACE_MS,
+  WIRE_ANSWERS,
+  WIRE_FULL,
+  WIRE_LEGACY,
   type Tabs,
   type UpdateResult,
   afterClear,
+  answerWaitOver,
+  answerableAsk,
+  answersFrom,
   applyBackground,
   applyHandoff,
   applyWord,
+  askIdOf,
   askKey,
   askOf,
   asksToSend,
@@ -35,11 +47,13 @@ import {
   classifyReject,
   emptySnap,
   hasBackground,
+  hasLongQuestion,
   isHandoff,
   keepMonitorId,
   monitorTaskId,
   nextTabs,
   marketplaceFailure,
+  parseAnswerReply,
   parseReply,
   parseTtyLine,
   parseWaitReply,
@@ -52,6 +66,7 @@ import {
   tabsKey,
   updateRejectCode,
   updateText,
+  versionAtLeast,
   type Ask,
   type ReadOutcome,
   type Word,
@@ -60,8 +75,9 @@ import {
 const SNAP = { plugin: 'usage-feed', key: 'snap' } as const
 
 type Step = (snap: UsageFeedSnap, nowS: number) => UsageFeedSnap | null
-// ask: the app's 200 reply said {"tabs":true}. wait: it said {"wait":true}. update: its token, when the reply carried one
-type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string }
+// ask: the app's 200 reply said {"tabs":true}. wait: it said {"wait":true}. update: its token, when the reply carried one.
+// asks: it said {"asks":2} or more, so it takes full question text. answers: {"asks":3} or more, so it also serves answers
+type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean }
 
 const agentOf = (e: unknown): string | undefined => {
   const a = (e as { agent_id?: unknown }).agent_id
@@ -84,14 +100,28 @@ const backgroundStep = (flag: boolean): Step => snap => applyBackground(snap, fl
 
 // The ask of a classic.PermissionRequest (askOf), kept in ctx.asks, never in $.state. Run inside update's one-at-a-time
 // section after the word step, so that the ask and its agent's waiting are set together; a changed ask gives a copy of
-// the snapshot, so that a send follows even when the word was waiting already.
-const askStep = (ctx: Ctx, agentId: string | undefined, e: unknown): Step => snap => {
+// the snapshot, so that a send follows even when the word was waiting already. id: the main thread's answerable question's
+// id (askIdOf), kept with the ask; the text built for an app that does not serve answers leaves it out (updateText).
+const askStep = (ctx: Ctx, agentId: string | undefined, e: unknown, id?: string): Step => snap => {
   const key = askKey(agentId)
-  const ask = askOf(e)
+  const found = askOf(e)
+  const ask = id !== undefined && found?.kind === 'question' ? { ...found, id } : found
   const before = ctx.asks.get(key) ?? null
   if (ask === null) ctx.asks.delete(key)
   else ctx.asks.set(key, ask)
   return JSON.stringify(before) === JSON.stringify(ask) ? null : { ...snap }
+}
+
+// The main thread's question still stands but nothing waits for a phone answer to it any more (the app said gone, quit
+// or refused, or the two hours ran out): its id is taken off the ask, so that the sends after this carry none and the app
+// stops offering the question for an answer. An ask with another id, or with none, is left as it is.
+const dropAskIdStep = (ctx: Ctx, id: string): Step => snap => {
+  const key = askKey(undefined)
+  const ask = ctx.asks.get(key)
+  if (ask === undefined || ask.kind !== 'question' || ask.id !== id) return null
+  const { id: _id, ...rest } = ask
+  ctx.asks.set(key, rest)
+  return { ...snap }
 }
 
 const titleStep = (title: unknown): Step => snap => (typeof title === 'string' && title !== '' && title !== snap.title ? { ...snap, title } : null)
@@ -120,8 +150,15 @@ type Ctx = {
   tail: Promise<unknown>
   // Terminal's tab bar, read only while devTopBars asks; kept in module memory, never in $.state
   reader: { asked: boolean; busy: boolean; slow: boolean; lastMs: number; timer: { cancel: () => void } | null; tabs: Tabs | null }
-  // Updates sent without tabs because they would pass 16,000 bytes
+  // Updates sent without tabs because they would pass a body limit (16,000 bytes, or 64,000 for an app that takes full text)
   tabsDropped: number
+  // What each app takes (ctx.candidates' ids): full question text and a body of 64,000 bytes only while its latest 200 reply
+  // said {"asks":2} or more; any other answer (no field, 413, an error, a timeout) and the app is back on the legacy wire
+  // of 300 units and 16,000 bytes. failedAt: when a send of full text last got no such reply, so that no flip back to full
+  // asks for an immediate send within HEARTBEAT_MS of it. Kept in module memory, never in $.state.
+  // answers: the apps whose latest 200 reply said {"asks":3} or more: they take the id of a question and serve GET /v1/answer/<id>
+  // (an app a wait for an answer polls stays on that wire while the wait goes on: answer.polled, wireKindOf)
+  wire: { full: Set<string>; answers: Set<string>; failedAt: Map<string, number> }
   // The update devTopBars asks for: one run at a time, each token once, the outcome kept for every later message
   update: { busy: boolean; done: Set<string>; result: UpdateResult | null }
   // A click on this session's row in devTopBars' panel: its tty (a promise, started on the first send that needs it; null
@@ -133,6 +170,20 @@ type Ctx = {
   // What each waiting agent asks ('' the main thread, else its agentKey), set by askStep and pruned by bump, both in the
   // one-at-a-time section. Kept in module memory, never in $.state; a reload of the mod forgets them.
   asks: Map<string, Ask>
+  // Where the session runs and its Claude Code version, as the latest send read them (null before the first send)
+  run: { surface: string | null; version: string } | null
+  // The main thread's answerable question being waited for: its id, and whether the wait must end (the question was answered
+  // or ended some other way, or a new one came). One at most. Kept in module memory, never in $.state, never logged.
+  // polled: the apps the wait asks for the answer, those that served answers when it began or since; an app leaves when
+  // its 200 reply to a send no longer says so (learnWire), and all leave when the wait ends. Empty while nothing waits.
+  answer: { id: string; stopped: boolean; polled: Set<string> } | null
+  // Raised by one for every id made, so that two asks of one session never share an id
+  askCounter: number
+}
+
+// The wait for the main thread's question ends: answered at the terminal, ended, or replaced
+const stopAnswer = (ctx: Ctx): void => {
+  if (ctx.answer !== null) ctx.answer.stopped = true
 }
 
 // Read-modify-write of the snapshot one at a time: hooks run side by side
@@ -169,7 +220,14 @@ const post = async ($: EngineInterface, home: string, bundleId: string, text: st
       .then(
         r => {
           const reply = r.status === 200 ? parseReply(r.text) : null
-          return { status: r.status, ask: reply?.tabs === true, wait: reply?.wait === true, ...(reply?.update != null ? { update: reply.update } : {}) }
+          return {
+            status: r.status,
+            ask: reply?.tabs === true,
+            wait: reply?.wait === true,
+            asks: reply?.asks === true,
+            answers: reply?.answers === true,
+            ...(reply?.update != null ? { update: reply.update } : {}),
+          }
         },
         (err: unknown) => ({ error: String(err).slice(0, 200) }),
       )
@@ -287,10 +345,71 @@ const bump = ($: EngineInterface, ctx: Ctx): Promise<UsageFeedSnap> =>
     return next
   })
 
-const sendAll = async ($: EngineInterface, ctx: Ctx, text: string): Promise<Result[]> => {
+type WireKind = 'legacy' | 'full' | 'answers'
+// An app a wait for an answer polls stays on the answers wire while that wait goes on, whatever a send in between got
+// back (an error, a timeout, a non-200): to the app, a question that comes without its id is the id withdrawn, and it
+// answers the wait's GET gone. So one send that fails must not take the id off the next one; the wait's own fetch ends it.
+const wireKindOf = (ctx: Ctx, id: string): WireKind => {
+  const polled = ctx.answer?.polled.has(id) === true
+  return ctx.wire.answers.has(id) || polled ? 'answers' : ctx.wire.full.has(id) ? 'full' : 'legacy'
+}
+
+// Each app gets the text for its own wire: textFor is called at most once per wire, so at most three texts are built.
+// kinds: each candidate's wire, when the caller has read them already (sendUpdate, which notes what it sent in full)
+const sendAll = async (
+  $: EngineInterface,
+  ctx: Ctx,
+  textFor: (kind: WireKind) => string,
+  kinds: WireKind[] = ctx.candidates.map(id => wireKindOf(ctx, id)),
+): Promise<Result[]> => {
   const home = await $.env.get('HOME')
   if (typeof home !== 'string' || home === '') return []
-  return Promise.all(ctx.candidates.map(id => post($, home, id, text)))
+  const texts = new Map<WireKind, string>()
+  const textOf = (kind: WireKind): string => {
+    let t = texts.get(kind)
+    if (t === undefined) {
+      t = textFor(kind)
+      texts.set(kind, t)
+    }
+    return t
+  }
+  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy'))))
+}
+
+// What each app's reply to a send says about its wire: full only after a 200 that said {"asks":2} or more, answers only
+// after one that said {"asks":3} or more. Returns whether an app turned full, and whether one turned answers, that was not
+// before, and none of those had a send of full text fail in the last HEARTBEAT_MS. An app whose 200 reply does not say
+// answers also leaves the apps a wait polls (answer.polled); a send with no such reply at all leaves it there.
+const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: number): { full: boolean; answers: boolean } => {
+  let flipped = false
+  let answersFlipped = false
+  ctx.candidates.forEach((id, i) => {
+    const r = results[i]
+    if (r === undefined) return
+    const full = r.status === 200 && r.asks === true
+    const answers = full && r.answers === true
+    if (answers) {
+      if (!ctx.wire.answers.has(id)) {
+        ctx.wire.answers.add(id)
+        const failed = ctx.wire.failedAt.get(id)
+        if (failed === undefined || nowMs - failed >= HEARTBEAT_MS) answersFlipped = true
+      }
+    } else {
+      ctx.wire.answers.delete(id)
+      if (r.status === 200) ctx.answer?.polled.delete(id)
+    }
+    if (full) {
+      if (!ctx.wire.full.has(id)) {
+        ctx.wire.full.add(id)
+        const failed = ctx.wire.failedAt.get(id)
+        if (failed === undefined || nowMs - failed >= HEARTBEAT_MS) flipped = true
+      }
+    } else {
+      ctx.wire.full.delete(id)
+      if (sentFull[i] === true) ctx.wire.failedAt.set(id, nowMs)
+    }
+  })
+  return { full: flipped, answers: answersFlipped }
 }
 
 // Every update says reads_tabs: the host refuses a hooks module that reads $.process.run as a value ("hooks module did
@@ -304,7 +423,9 @@ const setAsk = ($: EngineInterface, ctx: Ctx, ask: boolean): void => {
   if (on === r.asked) return
   r.asked = on
   if (on) {
-    r.timer = $.clock.every(TABS_MS, () => void readTabs($, ctx))
+    // A read never rejects into the timer: when the module unloads mid-read the engine rejects the read and refuses the
+    // calls readTabs makes after it
+    r.timer = $.clock.every(TABS_MS, () => void readTabs($, ctx).catch(() => undefined))
   } else {
     r.timer?.cancel()
     r.timer = null
@@ -388,24 +509,47 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const surfaces: readonly unknown[] =
     snap.interactive == null || (entrypoint !== 'cli' && entrypoint !== 'claude-desktop') ? await $.session.surfaces() : []
   const interactive = background || (snap.interactive ?? surfaces.length > 0)
+  const sessionId = await $.session.id()
+  const root = await $.session.root()
+  const model = await $.session.model()
+  const version = (await $.session.version()).version
   const record = buildRecord({
     nowMs,
-    sessionId: await $.session.id(),
-    root: await $.session.root(),
-    model: await $.session.model(),
-    version: (await $.session.version()).version,
+    sessionId,
+    root,
+    model,
+    version,
     usage: await $.session.usage(),
     title: snap.title,
     effort: snap.effort,
   })
   const nowS = Math.floor(nowMs / 1000)
+  const sentAsks = asksToSend(ctx.asks, snap, nowS)
+  const surface = surfaceOf(entrypoint, surfaces, background)
+  ctx.run = { surface, version }
   const built = buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, {
-    asks: asksToSend(ctx.asks, snap, nowS),
-    surface: surfaceOf(entrypoint, surfaces, background),
+    asks: sentAsks,
+    surface,
   })
-  const { text, droppedTabs } = updateText(built)
-  if (droppedTabs) ctx.tabsDropped += 1
-  const results = await sendAll($, ctx, text)
+  // Each app gets the text for its wire (updateText): full question text only after its reply said it takes it
+  let dropped = false
+  const kinds = ctx.candidates.map(id => wireKindOf(ctx, id))
+  const sentFull = kinds.map(kind => kind !== 'legacy')
+  const results = await sendAll(
+    $,
+    ctx,
+    kind => {
+      const t = updateText(built, kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
+      dropped = dropped || t.droppedTabs
+      return t.text
+    },
+    kinds,
+  )
+  if (dropped) ctx.tabsDropped += 1
+  // An app that has just said it takes full text, while a question over 300 units waits: send again at once, in full
+  // (or an app that has just said it serves answers, while the main thread's answerable question waits without its id sent)
+  const learned = learnWire(ctx, results, sentFull, await $.clock.now())
+  if ((learned.full && hasLongQuestion(sentAsks)) || (learned.answers && sentAsks.main?.kind === 'question' && sentAsks.main.id !== undefined)) kick($, ctx)
   // The ask is the latest send's: true when any candidate's 200 said so, false after a send in which none did
   if (!ctx.closed) setAsk($, ctx, results.some(x => x.ask === true))
   const token = results.find(x => x.update !== undefined)?.update
@@ -461,8 +605,12 @@ export const register: Register = (on, options) => {
     tabsDropped: 0,
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
+    wire: { full: new Set(), answers: new Set(), failedAt: new Map() },
     monitorIds: new Set(),
     asks: new Map(),
+    run: null,
+    answer: null,
+    askCounter: 0,
   }
 
   on('session.start', async ($, e, next) => {
@@ -491,6 +639,8 @@ export const register: Register = (on, options) => {
 
   }).catch((_, e, next) => next(e))
   on('classic.PostToolUse', async ($, e, next) => {
+    // The question was answered or ended: the wait for the phone ends (noted before any await)
+    if (e.tool_name === 'AskUserQuestion' && agentOf(e) === undefined) stopAnswer(ctx)
     // Noted before any await, so the Stop that follows this call finds it
     try {
       const id = monitorTaskId(e)
@@ -503,15 +653,95 @@ export const register: Register = (on, options) => {
 
   }).catch((_, e, next) => next(e))
   on('classic.PostToolUseFailure', async ($, e, next) => {
+    if (e.tool_name === 'AskUserQuestion' && agentOf(e) === undefined) stopAnswer(ctx)
     await observe($, ctx, wordStep(agentOf(e), 'busy'))
     return next(e)
 
   }).catch((_, e, next) => next(e))
-  // Before next: the hooks beneath may wait for the person's answer
+  // The hooks beneath run first (next), then, for the main thread's answerable AskUserQuestion on a terminal session of
+  // Claude Code 2.1.337 or later, with an app that serves answers, this waits for the person's answer from the phone: one
+  // GET /v1/answer/<id> after another, each held by the app up to 25 s, for two hours at most. The terminal's dialog stays
+  // up meanwhile and an answer there wins; a hook that waits is not told (measured), so the stops are the other hooks'
+  // (stopAnswer). It answers only with a pick that fits the question's own options (answersFrom); every other end returns
+  // what the hooks beneath returned. While it waits, each app it asks keeps getting the question with its id (wireKindOf).
   on('classic.PermissionRequest', async ($, e, next) => {
-    await observe($, ctx, steps(effortStep(e), wordStep(agentOf(e), 'waiting'), askStep(ctx, agentOf(e), e)))
-    return next(e)
-
+    const agent = agentOf(e)
+    let entry: { id: string; stopped: boolean; polled: Set<string> } | null = null
+    if (agent === undefined) {
+      // A new question of the main thread ends the wait for the last one
+      stopAnswer(ctx)
+      ctx.answer = null
+      try {
+        if (e.tool_name === 'AskUserQuestion' && answerableAsk(e.tool_input)) {
+          let run = ctx.run
+          if (run === null) {
+            const entrypoint = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+            const background = (await $.env.get('CLAUDE_CODE_SESSION_KIND')) === 'bg'
+            run = { surface: surfaceOf(entrypoint, await $.session.surfaces(), background), version: (await $.session.version()).version }
+          }
+          if (run.surface === 'terminal' && versionAtLeast(run.version)) {
+            ctx.askCounter += 1
+            const id = askIdOf({
+              sessionId: await $.session.id(),
+              askKey: askKey(agent),
+              nowMs: await $.clock.now(),
+              counter: ctx.askCounter,
+              questions: (e.tool_input as { questions?: unknown }).questions,
+            })
+            entry = { id, stopped: false, polled: new Set() }
+            ctx.answer = entry
+          }
+        }
+      } catch {
+        // no id: the question is not answered from the phone
+      }
+    }
+    await observe($, ctx, steps(effortStep(e), wordStep(agent, 'waiting'), askStep(ctx, agent, e, entry?.id)))
+    const r = await next(e)
+    if (entry === null) return r
+    const mine = entry
+    if ((r as { decision?: unknown } | undefined)?.decision !== undefined) {
+      // The hooks beneath answered the request: nothing waits for the phone, so a question that still stands loses its id
+      if (!mine.stopped && !ctx.closed) await observe($, ctx, dropAskIdStep(ctx, mine.id))
+      return r
+    }
+    try {
+      const home = await $.env.get('HOME')
+      const t0 = await $.clock.now()
+      // The apps this wait polls (mine.polled): a send that fails drops an app from wire.answers, but the app still holds
+      // the question and still gets it with its id (wireKindOf), so the wait goes on with these until a fetch says
+      // otherwise (gone, a non-200, a refusal) or the app's own reply to a send says it no longer serves answers
+      while (typeof home === 'string' && home !== '') {
+        for (const id of ctx.candidates) if (ctx.wire.answers.has(id)) mine.polled.add(id)
+        const now = ctx.candidates.filter(id => ctx.wire.answers.has(id))
+        const apps = now.length > 0 ? now : ctx.candidates.filter(id => mine.polled.has(id))
+        if (mine.stopped || ctx.closed || next.signal.aborted || apps.length === 0 || answerWaitOver(t0, await $.clock.now())) break
+        const t1 = await $.clock.now()
+        // The fetch is awaited as it is, never raced against a timer: a timer's time counts against the hook's 10 s, a
+        // fetch's does not (measured); each app's fetch gives its parsed reply, a refusal or a non-200 gives 'bad'
+        const reply = await Promise.race(
+          apps.map(app =>
+            $.http.fetch(`http://localhost/v1/answer/${mine.id}`, { method: 'GET', socketPath: socketPath(home, app), timeoutMs: ANSWER_FETCH_TIMEOUT_MS }).then(
+              res => (res.status === 200 ? parseAnswerReply(res.text) : ({ kind: 'bad' } as const)),
+              () => ({ kind: 'bad' }) as const,
+            ),
+          ),
+        )
+        if (reply.kind === 'none' && (await $.clock.now()) - t1 >= 1000) continue
+        if (reply.kind !== 'pick' || mine.stopped || ctx.closed || next.signal.aborted) break
+        const answers = answersFrom(e.tool_input, reply.pick)
+        if (answers === null) break
+        return { decision: { behavior: 'allow', updatedInput: { ...(e.tool_input as object), answers } } }
+      }
+    } catch {
+      // no answer from the phone: what the hooks beneath returned stands
+    } finally {
+      // The wait is over, with an answer or without: no app is polled, so each is back on the wire its replies say
+      mine.polled.clear()
+    }
+    // The wait is over with no answer. A question that still stands (not answered, ended or replaced) loses its id
+    if (!mine.stopped && !ctx.closed && !next.signal.aborted) await observe($, ctx, dropAskIdStep(ctx, mine.id))
+    return r
   }).catch((_, e, next) => next(e))
   on('classic.Stop', async ($, e, next) => {
     await observe($, ctx, steps(
@@ -544,6 +774,7 @@ export const register: Register = (on, options) => {
   // Every turn's end, whatever its reason: main idle, or that agent removed (an Escape on a permission prompt gives
   // only this event, and a stopped agent gets no SubagentStop)
   on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) stopAnswer(ctx)
     await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : wordStep(undefined, 'idle'))
     return next(e)
   })
@@ -553,6 +784,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
   on('session.end', async ($, e, next) => {
+    stopAnswer(ctx)
     try {
       const clearing = e.reason === 'clear' || e.reason === 'resume'
       ctx.pending = false
@@ -563,7 +795,7 @@ export const register: Register = (on, options) => {
         setAsk($, ctx, false)
       }
       const snap = await bump($, ctx)
-      await sendAll($, ctx, JSON.stringify(buildEnd(snap.seq, e.sessionId)))
+      await sendAll($, ctx, () => JSON.stringify(buildEnd(snap.seq, e.sessionId)))
       // The process goes on under a new id: idle, no agents, no name, until its events arrive
       if (clearing) await update($, ctx, (s, nowS) => afterClear(s, nowS))
     } catch {

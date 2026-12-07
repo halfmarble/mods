@@ -4,7 +4,7 @@ import type { UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.6.0'
+export const MOD_VERSION = '1.8.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -34,15 +34,26 @@ export const UPDATE_MARKETPLACE_ARGV = ['claude', 'plugin', 'marketplace', 'upda
 export const UPDATE_PLUGIN_ARGV = ['claude', 'plugin', 'update', 'usage-feed@halfmarble', '--json']
 export const VERSION_MAX_BYTES = 32
 export const FAILURE_CODE_MAX_BYTES = 32
-// A body over this is sent without tabs, then without the subagents' asks, then without the questions' text
-export const BODY_TABS_MAX_BYTES = 16000
-// A waiting question or permission (`ask`): at most 4 questions of 4 options each, a question cut to 300 UTF-16 units,
-// an option's label and a tool's name to 80, each cut ending in "…"; at most 8 subagents' asks in one update
+// The most bytes of one update: 16,000 for an app that has not said it takes full question text (it refuses a body past
+// 16,384), 64,000 for one that has (its limit is 65,536). A body over it is sent without tabs, then with the subagents'
+// asks cut, then without them, then with the main thread's questions cut shorter, then without the questions' text.
+export const BODY_MAX_BYTES_LEGACY = 16000
+export const BODY_MAX_BYTES_FULL = 64000
+// A waiting question or permission (`ask`): at most 4 questions of 4 options each, a question kept to 2,000 UTF-16 units
+// (cut to 300 for an app that has not said it takes more), an option's label and a tool's name to 80, each cut ending in
+// "…"; at most 8 subagents' asks in one update
 export const ASK_QUESTIONS_MAX = 4
 export const ASK_OPTIONS_MAX = 4
-export const ASK_QUESTION_MAX = 300
+export const ASK_QUESTION_MAX = 2000
+export const ASK_QUESTION_LEGACY_MAX = 300
 export const ASK_LABEL_MAX = 80
 export const ASK_AGENTS_MAX = 8
+// Answering a question from the phone: the oldest Claude Code that was measured to take a PermissionRequest hook's answer
+// to AskUserQuestion while the terminal's dialog stays up; the app holds each GET /v1/answer/<id> up to 25 s, so the
+// fetch may wait 30 s; the whole wait for one question ends after two hours
+export const CC_MIN_ANSWER_VERSION = '2.1.337'
+export const ANSWER_FETCH_TIMEOUT_MS = 30000
+export const ANSWER_WAIT_MAX_MS = 7200000
 // Claude Code's status marks in a tab title, each followed by a space
 export const TAB_MARKS = ['\u2733', '\u25d0', '\u25d1']
 // Each window's tab titles joined by the unit separator, one window to a line; a window with no tab group (one tab)
@@ -347,20 +358,89 @@ export const buildUpdate = (
   ...(updateResult !== null ? { update_result: updateResult } : {}),
 })
 
-// The text to post. Past 16,000 bytes: without tabs (counted by the caller), then without the subagents' asks, then
-// with the main thread's question sent with no questions; a permission's tool name stays.
-export const updateText = (u: ReturnType<typeof buildUpdate>): { text: string; droppedTabs: boolean } => {
-  const fits = (t: string): boolean => utf8(t).length <= BODY_TABS_MAX_BYTES
+export type Update = ReturnType<typeof buildUpdate>
+
+// What one app takes: how many UTF-16 units of a question and how many bytes of body. An app says it takes full text
+// with "asks":2 in its 200 reply (parseReply); until it does, and after any reply without it, it gets the legacy wire.
+// ids: the main thread's answerable question carries its id; an app says so with "asks":3
+export type AskWire = { questionMax: number; bodyMax: number; ids?: boolean }
+export const WIRE_LEGACY: AskWire = { questionMax: ASK_QUESTION_LEGACY_MAX, bodyMax: BODY_MAX_BYTES_LEGACY }
+export const WIRE_FULL: AskWire = { questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL }
+export const WIRE_ANSWERS: AskWire = { questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL, ids: true }
+
+// The ask with each question cut to max UTF-16 units; the same object when none is longer. cutText(cutText(s, 2000), 300)
+// is cutText(s, 300), so an ask kept at 2,000 and cut here is the ask cut at 300 when it was read.
+const cutQuestions = (a: Ask | null, max: number): Ask | null => {
+  if (a === null || a.kind !== 'question' || a.questions.every(x => x.question.length <= max)) return a
+  return { ...a, questions: a.questions.map(x => (x.question.length <= max ? x : { ...x, question: cutText(x.question, max) })) }
+}
+
+// The update with the subagents' questions cut to max; the same object when none is longer
+const cutAgentAsks = (u: Update, max: number): Update => {
+  const was = u.state.agent_asks
+  if (was === undefined) return u
+  const entries = Object.entries(was)
+  const cut = entries.map(([k, a]) => [k, cutQuestions(a, max) as Ask] as const)
+  if (cut.every(([k, a], i) => a === entries[i]![1] && k === entries[i]![0])) return u
+  return { ...u, state: { ...u.state, agent_asks: Object.fromEntries(cut) } }
+}
+
+// The update with the main thread's and the subagents' questions cut to max; the same object when none is longer
+const cutAsks = (u: Update, max: number): Update => {
+  const ask = cutQuestions(u.state.ask, max)
+  const main = ask === u.state.ask ? u : { ...u, state: { ...u.state, ask } }
+  return cutAgentAsks(main, max)
+}
+
+// Whether an ask of the update has a question over the legacy cut
+export const hasLongQuestion = (asks: SentAsks): boolean =>
+  [asks.main, ...Object.values(asks.agents)].some(a => a?.kind === 'question' && a.questions.some(x => x.question.length > ASK_QUESTION_LEGACY_MAX))
+
+// The update with the main thread's ask stripped of its id
+const withoutAskId = (u: Update): Update => {
+  const { id: _id, ...ask } = u.state.ask as Ask & { kind: 'question' }
+  return { ...u, state: { ...u.state, ask } }
+}
+
+// The text to post, cut to the wire's question length. Past its body limit, in this order: without tabs (counted by the
+// caller); the subagents' questions cut to 300 units; without the subagents' asks; the main thread's questions cut to one
+// length, the longest that fits (found by halving), none shorter than a cut ending in "…"; last, the main thread's question
+// sent with no questions. A permission's tool name stays.
+export const updateText = (u1: Update, wire: AskWire = WIRE_LEGACY): { text: string; droppedTabs: boolean } => {
+  const fits = (t: string): boolean => utf8(t).length <= wire.bodyMax
+  // An app that has not said it serves answers never sees an id (only the main thread's ask can carry one)
+  const u0 = wire.ids !== true && u1.state.ask?.kind === 'question' && u1.state.ask.id !== undefined ? withoutAskId(u1) : u1
+  const u = cutAsks(u0, wire.questionMax)
   const text = JSON.stringify(u)
   if (fits(text)) return { text, droppedTabs: false }
   const { tabs: _t, ...rest } = u
   const droppedTabs = u.tabs !== undefined
   const noTabs = JSON.stringify(rest)
   if (fits(noTabs)) return { text: noTabs, droppedTabs }
+  const restUpdate = rest as Update
+  const agentsCut = cutAgentAsks(restUpdate, ASK_QUESTION_LEGACY_MAX)
+  if (agentsCut !== restUpdate) {
+    const shorter = JSON.stringify(agentsCut)
+    if (fits(shorter)) return { text: shorter, droppedTabs }
+  }
   const { agent_asks: _a, ...state } = rest.state
   const noAgentAsks = { ...rest, state }
   const fewer = JSON.stringify(noAgentAsks)
   if (fits(fewer)) return { text: fewer, droppedTabs }
+  const main = state.ask
+  if (main?.kind === 'question' && main.questions.length > 0) {
+    const withCap = (cap: number): string => JSON.stringify({ ...noAgentAsks, state: { ...state, ask: cutQuestions(main, cap) } })
+    if (fits(withCap(1))) {
+      let lo = 1
+      let hi = wire.questionMax
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        if (fits(withCap(mid))) lo = mid
+        else hi = mid - 1
+      }
+      return { text: withCap(lo), droppedTabs }
+    }
+  }
   const ask: Ask | null = state.ask?.kind === 'question' ? { kind: 'question', questions: [] } : state.ask
   return { text: JSON.stringify({ ...noAgentAsks, state: { ...state, ask } }), droppedTabs }
 }
@@ -375,7 +455,9 @@ export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => 
 export type AskQuestion = { question: string; options: string[]; multi: boolean }
 // A question (AskUserQuestion: its questions, their options' labels and whether each takes several answers; headers and
 // descriptions left out) or a permission (the tool's name only: no command and nothing else of the tool's input)
-export type Ask = { kind: 'question'; questions: AskQuestion[] } | { kind: 'permission'; tool: string }
+// id: 16 lowercase hex digits, on the main thread's answerable question only (askIdOf); sent only to an app that said it
+// serves answers (WIRE_ANSWERS)
+export type Ask = { kind: 'question'; questions: AskQuestion[]; id?: string } | { kind: 'permission'; tool: string }
 // The asks an update carries: the main thread's, and waiting subagents' by agentKey
 export type SentAsks = { main: Ask | null; agents: Record<string, Ask> }
 export type Surface = 'terminal' | 'desktop' | 'daemon'
@@ -420,6 +502,83 @@ export const askOf = (e: unknown): Ask | null => {
     }
   }
   return { kind: 'question', questions }
+}
+
+// ---------------------------------------------------------------- answering a question from the phone
+
+// A question's id: 16 lowercase hex digits, FNV-1a 64 of the session, the ask's key, the time, a per-process counter and
+// the questions as they came. Made once per answerable question and kept in memory only.
+export const askIdOf = (p: { sessionId: string; askKey: string; nowMs: number; counter: number; questions: unknown }): string =>
+  fnv1a64([p.sessionId, p.askKey, String(p.nowMs), String(p.counter), JSON.stringify(p.questions) ?? ''].join('\x1f'))
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+// The questions of an AskUserQuestion's tool_input that the phone may answer by option numbers, or null: 1 to 4 questions,
+// each with a non-empty string question and 1 to 4 options that each have a non-empty string label (the phone's parser drops an empty one; so that an option's number is its place
+// in tool_input's own list), multiSelect absent or a boolean, no two questions with the same text (the answers are keyed
+// by it), and no label holding ", " in a multiSelect question (its answer is the labels joined with ", ")
+const answerQuestions = (toolInput: unknown): { question: string; labels: string[]; multi: boolean }[] | null => {
+  if (!isObj(toolInput)) return null
+  const all = toolInput.questions
+  if (!Array.isArray(all) || all.length < 1 || all.length > ASK_QUESTIONS_MAX) return null
+  const out: { question: string; labels: string[]; multi: boolean }[] = []
+  for (const q of all) {
+    if (!isObj(q) || typeof q.question !== 'string' || q.question === '') return null
+    const { options, multiSelect } = q
+    if (!Array.isArray(options) || options.length < 1 || options.length > ASK_OPTIONS_MAX) return null
+    if (multiSelect !== undefined && typeof multiSelect !== 'boolean') return null
+    const labels: string[] = []
+    for (const o of options) {
+      if (!isObj(o) || typeof o.label !== 'string' || o.label === '') return null
+      labels.push(o.label)
+    }
+    const multi = multiSelect === true
+    if (multi && labels.some(l => l.includes(', '))) return null
+    if (out.some(x => x.question === q.question)) return null
+    out.push({ question: q.question, labels, multi })
+  }
+  return out
+}
+
+export const answerableAsk = (toolInput: unknown): boolean => answerQuestions(toolInput) !== null
+
+// The answers for a pick, or null: pick has one entry per question, in order; each entry is an ascending list of distinct
+// whole numbers, each an index into that question's options, one for a single choice and one or more for a multiSelect.
+// answers[question] is the label (the original, not a cut one) or, for several, the labels in option order joined with ", ".
+export const answersFrom = (toolInput: unknown, pick: unknown): Record<string, string> | null => {
+  const qs = answerQuestions(toolInput)
+  if (qs === null || !Array.isArray(pick) || pick.length !== qs.length) return null
+  const answers: Record<string, string> = {}
+  for (let i = 0; i < qs.length; i++) {
+    const q = qs[i]!
+    const chosen: unknown = pick[i]
+    if (!Array.isArray(chosen) || chosen.length < 1 || (!q.multi && chosen.length !== 1)) return null
+    let prev = -1
+    const picked: string[] = []
+    for (const n of chosen) {
+      if (typeof n !== 'number' || !Number.isInteger(n) || n <= prev || n >= q.labels.length) return null
+      prev = n
+      picked.push(q.labels[n]!)
+    }
+    answers[q.question] = picked.join(', ')
+  }
+  return answers
+}
+
+// Whether the wait for one question, begun at startMs, has lasted ANSWER_WAIT_MAX_MS by nowMs
+export const answerWaitOver = (startMs: number, nowMs: number): boolean => !(nowMs - startMs < ANSWER_WAIT_MAX_MS)
+
+// Whether a Claude Code version ("2.1.337", a suffix after the third number allowed) is at least min, part by part
+export const versionAtLeast = (version: unknown, min: string = CC_MIN_ANSWER_VERSION): boolean => {
+  const parse = (v: unknown): number[] | null => {
+    const m = typeof v === 'string' ? /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:[-+].*)?$/.exec(v) : null
+    return m === null ? null : [Number(m[1]), Number(m[2]), Number(m[3])]
+  }
+  const a = parse(version)
+  const b = parse(min)
+  if (a === null || b === null) return false
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!
+  return true
 }
 
 // The key an ask is kept under: '' for the main thread (agentKey never gives ''), else the agent's key
@@ -563,15 +722,24 @@ export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind 
 // An app's reply body: a JSON object, at most 64 bytes of text used. tabs: its "tabs" is true. update: its "update" is
 // a token, 16 lowercase hex digits; any other value is no token.
 // wait: its "wait" is true, so a GET /v1/wait may follow.
-export type Reply = { tabs: boolean; wait: boolean; update: string | null }
+// asks: its "asks" is an integer of 2 or more, so the app takes a question of 2,000 units and a body of 64,000 bytes; an
+// absent "asks", and any other value (1, "2", 2.5, null), mean the app takes only what 1.6.0 sent.
+// answers: its "asks" is an integer of 3 or more: it also serves GET /v1/answer/<id> and takes the id of a question.
+export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean }
 export const parseReply = (text: unknown): Reply => {
-  const none: Reply = { tabs: false, wait: false, update: null }
+  const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false }
   if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return none
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return none
-    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown }
-    return { tabs: o.tabs === true, wait: o.wait === true, update: typeof o.update === 'string' && /^[0-9a-f]{16}$/.test(o.update) ? o.update : null }
+    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown }
+    return {
+      tabs: o.tabs === true,
+      wait: o.wait === true,
+      update: typeof o.update === 'string' && /^[0-9a-f]{16}$/.test(o.update) ? o.update : null,
+      asks: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 2,
+      answers: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 3,
+    }
   } catch {
     return none
   }
@@ -591,6 +759,33 @@ export const parseWaitReply = (text: unknown): 'select' | 'none' | 'bad' => {
     return keys.length === 1 && (v as { select?: unknown }).select === true ? 'select' : 'bad'
   } catch {
     return 'bad'
+  }
+}
+
+// The answer to GET /v1/answer/<id>, at most 64 bytes: {} when the app's hold ran out (none), {"gone":true} when the app
+// no longer takes an answer for that id (gone), {"pick":[[0],[1,2]]} (only that key: 1 to 4 lists of 1 to 4 whole numbers
+// from 0 to 3) for a pick, anything else bad. The longest pick, four lists of four, is 50 bytes.
+export type AnswerReply = { kind: 'none' } | { kind: 'gone' } | { kind: 'bad' } | { kind: 'pick'; pick: number[][] }
+export const parseAnswerReply = (text: unknown): AnswerReply => {
+  const bad: AnswerReply = { kind: 'bad' }
+  if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return bad
+  try {
+    const v: unknown = JSON.parse(text)
+    if (!isObj(v)) return bad
+    const keys = Object.keys(v)
+    if (keys.length === 0) return { kind: 'none' }
+    if (keys.length !== 1) return bad
+    if (keys[0] === 'gone') return v.gone === true ? { kind: 'gone' } : bad
+    if (keys[0] !== 'pick') return bad
+    const pick = v.pick
+    if (!Array.isArray(pick) || pick.length < 1 || pick.length > ASK_QUESTIONS_MAX) return bad
+    for (const l of pick) {
+      if (!Array.isArray(l) || l.length < 1 || l.length > ASK_OPTIONS_MAX) return bad
+      if (!l.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < ASK_OPTIONS_MAX)) return bad
+    }
+    return { kind: 'pick', pick: pick as number[][] }
+  } catch {
+    return bad
   }
 }
 
