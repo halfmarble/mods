@@ -1,3 +1,10 @@
+// One limit window's figure as the mod last saw it. used: the percent used. resets_at: when the window resets, in
+// epoch seconds, null when Claude Code gave no time. at: when the mod first saw this figure, in epoch seconds, null when
+// it cannot tell (the figure was already there at the first look of a snapshot that held no readings)
+export type Reading = { used: number; resets_at: number | null; at: number | null }
+// The 5-hour and the weekly window's readings; a window the mod has not seen has none
+export type Readings = { five_hour?: Reading; seven_day?: Reading }
+
 // The state this mod keeps in $.state: one snapshot per session, which a reload of the mod keeps.
 export type UsageFeedSnap = {
   // Counts the messages sent for this session, so a receiver can tell a late one from a newer one
@@ -16,6 +23,9 @@ export type UsageFeedSnap = {
   // Whether, at the main thread's last Stop, Claude Code listed background work in flight or a scheduled wake-up
   // (hasBackground); absent in snapshots saved by 1.4.1 and earlier, read as false
   background?: boolean
+  // Each limit window's figure with the time the mod first saw it (nextReadings), so that a reload of the mod keeps the
+  // times; absent in snapshots saved by 1.11.0 and earlier and before a session's first update, read as no readings yet
+  readings?: Readings
 }
 
 declare module 'claude-code' {

@@ -3,8 +3,9 @@
 A Claude Code mod that tells devTopBars (the paid macOS menu-bar app) how much of your Claude Code plan you have used
 and what each of your running sessions is doing. devTopBars shows the 5-hour and weekly limits and one bar per session,
 and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
-workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), or handoff (idle, and either its last reply hands
-off to a new session, or past 250,000 tokens of context or 16 hours: time for a new session).
+workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), handoff (idle, and its last reply hands
+off to a new session), or wrap-up (idle, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
+to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff).
 
 usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic. Claude and
 Claude Code are trademarks of Anthropic.
@@ -41,7 +42,7 @@ Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own fo
 It sends only to the app on this Mac and writes nothing to disk. If you turn on the app's switch to send sessions to
 your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
 (Terminal or the desktop app) and its Terminal tab position, its context, cost, duration and prompt-cache figures, your
-usage limits, and each waiting question with its options, or the name of the tool it asks to run, to your own iCloud.
+usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), to your own iCloud.
 When devTopBars is not running the mod's attempt is
 refused at once and costs next to nothing.
 
@@ -51,7 +52,11 @@ For each session, about every 10 seconds and at each change:
   folder (not the full path);
 - the model id, the effort level, the context window use (tokens, window, percent), the cost so far and the time since
   the session started;
-- the plan's 5-hour and weekly usage and when each resets;
+- the plan's 5-hour and weekly usage and when each resets, and with each figure the second the mod first saw it
+  (`read_at`), so that devTopBars can show the newest of several sessions' figures. Claude Code gives a figure no
+  time, so the mod notes when a figure changes; a figure that was already there when the mod first looked has no
+  time until it next changes. The mod keeps the two figures and their times with the session's other state it keeps,
+  where a reload of the mod finds them;
 - Claude Code's version;
 - the session's state (busy, waiting, idle) and that of each subagent, by the subagent's id (an id that is not
   1 to 64 letters and digits is sent as a hash), each with the second it began, and whether the session's last reply
@@ -60,7 +65,8 @@ For each session, about every 10 seconds and at each change:
   session, a session to start or one started in a folder, a start in a folder (Claude Code or `claude` opened or run in
   one included), or a prompt to start, use, paste, copy or queued (Claude Code's own input prompt, as in "Paste this at
   the prompt", does not count), and names no Terminal tab unless it names a new, fresh or next session in a folder,
-  and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh, and
+  and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh; or, in a session where the line described under "A
+  handoff started from your iPhone" (below) was printed, a reply that says to type `/clear` and then `go`, and
   whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
   (`background`; only yes or no is sent, nothing of the work itself);
 - whether the session is interactive (a `claude -p` run is not; a background session that Claude Code's daemon
@@ -73,20 +79,66 @@ For each session, about every 10 seconds and at each change:
   2,000 UTF-16 code units each, an emoji counting two, or 300 for a devTopBars that has not said it takes more, as
   described below), its options' labels (four at most, 80 characters each) and whether it takes several answers, but
   not its header or the options' descriptions; for a permission, the name of the tool only (80 characters at most),
-  never its command or anything else of its input. It is kept in the mod's memory only, never on disk, and is cleared
+  never its command or anything else of its input, with the one exception of the next item but one. It is kept in the mod's memory only, never on disk, and is cleared
   once the session or subagent no longer waits, or, for a tool you allow, once that tool has finished;
 - for the main session's question that can be answered from your iPhone (below), and only to a devTopBars that said
   `"asks": 3`, an id of 16 hex digits the mod makes for that question; it is kept in the mod's memory only;
+- for the main session's tool request that can be allowed or denied from your iPhone (below), and only to a devTopBars
+  that said `"asks": 4`, which it does only while its switch "Allow or deny tools from your iPhone" is on: what an Allow
+  would approve, whole (a shell command, or the tool's whole input: at most 2,000 UTF-16 code units, never cut), the
+  folder it would run in, and an id of 16 hex digits the mod makes for that request. A command can hold a password or a
+  token: with that switch off, and for every request that cannot be answered from the phone, the tool's name is all
+  that is sent, with one exception: the mod learns that the switch went off from devTopBars' next reply, so one update
+  sent before that can still carry the three, and devTopBars drops them as they arrive. The three are kept in the
+  mod's memory only;
+- while a session offers a handoff that can be started from your iPhone (below), and only to a devTopBars that said
+  `"hand": 1`, which it does only while its switch "Hand off sessions from your iPhone" is on: an id of 16 hex digits
+  the mod makes for that offer (`hid`). It is kept in the mod's memory only. No text of a reply or of a tool's output
+  is sent with it;
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
 
-It sends no prompt text, no transcript and no file contents. When a session waits for you, it sends the question and
+It sends no prompt text, no transcript and no file contents. While the app asks for it (its switch "Send sessions to your iPhone" is on), it also sends, for the call a session runs now, the tool's name and one checked word: a command's program name, a file's name without its folder, an agent's type, a skill's name or a tool server's name. Of that call it never sends a command's text, a file's path or contents, a search pattern, an address or a prompt. When a session waits for you, it sends the question and
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends only for that yes
-or no, and keeps nothing of it. When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, and keeps that number only. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
+
+### The current step and the time spent
+
+Only while devTopBars asks for it, which it does with `"steps": 1` in its reply to the mod's update (its switch "Send sessions
+to your iPhone" is on), each update also carries, inside `state`, after the keys above, two more:
+
+- `step`: what the session does now. Either a tool call (`k` is `tool`: the tool's name, `tool`, and one checked word,
+  `detail`: the program a Bash command starts with, a file's name without its folder, a skill's name, the agent type of an Agent call, or the
+  tool server's name of an MCP tool; with an agent's call, `agent` is the agent's type), or an agent at work (`k` is `agent`), or the
+  model thinking or writing its reply (`k` is `model`). `more` counts the other calls open (for an agent at work, the other agents at work) and `at` is the second the call,
+  the agent or the thinking began. The main thread's call comes first; while only agents work, the call of an agent that
+  has one open longest; a session that waits at a question or a permission has none.
+- `prompt`: the second your prompt came (`at`) and, when the session stated in a reply a line that starts with a whole
+  percentage and holds a count ("40% - 2/5"), that number (`pct`) and the second it was stated (`pct_at`). A prompt is
+  your own typed prompt, a `claude -p` prompt, or Remote Control's or a host's; it is kept across the short rests between an agent's stop and the
+  next turn, is not sent while the session is at rest (the main thread idle, no agent at work or waiting, no background work marked; an agent at work for more than two hours is not counted), and is dropped
+  when work starts after the session has been at rest for more than 60 seconds.
+
+The command's program name is the first word of its first line after any `NAME=value` words, `cd dir &&`, `set ...;` and
+wrappers such as `sudo`, `env` or `time`; a command with a quote, a backquote, a backslash, `$`, a parenthesis or a brace, or a character other than a printable ASCII one (a no-break space, say), in
+the words the mod has to read gives no word, and nothing else of a command is read. The word it takes is made of letters, digits, ".", "_", "+", "-", "/" and "~" alone: a word that holds a redirect, a pipe, "&&" or an address gives no word either. Nothing of this is written to disk or to
+a log: the mod keeps it in its memory only, and while devTopBars does not ask it keeps none of it but the time of your prompt,
+of the session's last rest and of the main thread's last free moment, and whether you have typed a prompt in the session
+and whether the session was at rest when you sent your last prompt. Every update, asked or not, says
+`"reply_max": 128`, the longest reply the mod reads (64 bytes before 1.10.0), so that a devTopBars writes the longer reply
+that holds `"steps"` only to a mod that reads it.
+
+Four limits:
+
+- In a `claude -p` session an agent's open call is shown first, before "thinking", also while its main thread thinks,
+  because nothing tells a main thread that waits for its agents from one that thinks.
+- A message typed while a turn runs does not start the time spent again; it goes on from the prompt before it.
+- The time spent runs on while a background command, a Monitor or a scheduled wake-up stands, for a session left on a loop
+  until your next prompt.
+- A compaction changes neither the step nor the time spent.
 
 ### Long questions
 
@@ -105,7 +157,9 @@ whole.
 A message that is still over its limit is shortened in this order, until it fits: the tab titles are left out; the
 subagents' questions are cut to 300 code units; the subagents' asks are left out; the main session's questions are cut to
 one shared length, the longest that fits; last, its questions are sent empty. A permission's tool name is never cut
-beyond its 80 characters.
+beyond its 80 characters. The text of a tool request that can be answered from your iPhone is never cut either: where
+the message is still over its limit without the subagents' asks, that text, its folder and its id are left out together
+and the tool's name stays.
 
 ### Terminal's tab titles
 
@@ -198,6 +252,30 @@ end tell
 The tty is the only input of the script, and only after the check above. The result is dropped; no title or tty is
 logged, stored or sent. The first run may make macOS ask whether Terminal's child may control Terminal.
 
+### A handoff started from your iPhone
+
+This is for a setup in which a hook of your own queues the next session's prompt, prints the line "To load it in this
+terminal: `/clear`, then `go`." when it does, and answers a first message of `go` in a cleared session by loading that
+prompt. Without such a hook no button is ever offered, and nothing in this section changes what a session does.
+
+In a session whose main thread ran a Bash call that printed that line on a line of its own, a reply that names
+`/clear` and then `go` in one sentence that is not negated, whatever else the sentence says, reads as a handoff, and
+the mod makes an id of 16 hex digits for it. Any prompt ends the offer while its turn runs. After a turn that another
+agent's or another session's message or a background task's notice started, the handoff is offered again, under a new
+id; after a turn you started, or a question the session asks in any turn, it is not. The id is offered only while the
+session is idle, with no background work and no question open, only in Apple's Terminal (the same check as for a click
+on a session's row, above) and with Claude Code 2.1.339 or later. It is sent only to a devTopBars that said
+`"hand": 1`, which it does only while its switch "Hand off sessions from your iPhone" is on.
+
+When you tap the button on your iPhone, devTopBars answers that session's `GET /v1/wait` with `{"handoff":"<the id>"}`.
+Only if that is the id the mod holds and the offer still stands, the mod takes the id out of its memory, clears the
+conversation and then submits the one word `go`, as if you had typed `/clear` and then `go`. The word is a constant in
+the mod's source: nothing from devTopBars, from the network or from a reply is ever submitted. An id acts once.
+
+The mod does not check what is queued, so what `go` loads is your hook's choice. With nothing queued for the session,
+the conversation is cleared and Claude Code gets the word `go` alone. The cleared conversation stays saved, and
+`/resume` brings it back.
+
 ## Updates
 
 devTopBars can tell you that a newer usage-feed exists and ask whether to update it. Only when you answer Update, devTopBars
@@ -230,10 +308,11 @@ Of the commands' output the mod keeps only a result and sends it, in every updat
 is left out. No other text of the output is stored, sent or logged. A session that already runs keeps its old version
 until you restart it; the update takes effect in new sessions and after a restart.
 
-Apart from the one case in "Answering a question from your iPhone" below, the mod only observes: it passes every event
-on as it received it and never answers a permission or changes a prompt. It reads and writes no file itself, and calls
-only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env` and, for the tab titles, the update and the click above,
-`$.process.run`.
+Apart from the handoff in "A handoff started from your iPhone" above and the two cases in "Answering a question from
+your iPhone" and "Allowing or denying a tool from your iPhone" below, the mod only observes: it passes every event on
+as it received it and never answers a permission or changes a prompt. It reads and writes no file itself, and calls
+only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`, `$.prompt.submit` for the handoff's `go` and, for the tab
+titles, the update, the click and the handoff's Terminal check above, `$.process.run`.
 
 ## Answering a question from your iPhone
 
@@ -247,7 +326,8 @@ question tool (AskUserQuestion), with the options you tapped on your iPhone. It 
 - every question has a non-empty text and one to four options, each with a non-empty text label, there are at most four questions, no two questions
   have the same text, and a question that takes several answers has no option whose label contains a comma and a space.
 
-A permission to run a tool is never answered, and no free text is: only the options of a question.
+No free text is ever answered: only the options of a question. A permission to run a tool is answered only as the
+next section says.
 
 The hook first lets the hooks beneath it run, as usual. If one of them answered, the mod does not wait, and takes the
 id off the question in what it sends next. If none of them answered, it asks devTopBars for your answer with
@@ -274,9 +354,65 @@ devTopBars that no longer says `"asks": 3` takes the id off the next update.
   range, picks out of order or repeated) is not used, and the question stays with the terminal.
 - It adds no file, no setting and no other network use: the same socket as above.
 
+## Allowing or denying a tool from your iPhone
+
+Since 1.9.0 the same hook can answer a second kind of request: Claude Code asking your permission to run a tool, with
+the Allow or the Deny you sent from your iPhone. It does so only when all of these hold:
+
+- the request is the main session's own, not a subagent's (while a hook waits on a subagent's request Claude Code shows
+  no dialog on your Mac, so there the answer stays with the Mac);
+- the session runs in a terminal on Claude Code 2.1.337 or later;
+- devTopBars' switch "Allow or deny tools from your iPhone" is on (off by default; it needs "Answer questions from your
+  iPhone"), and devTopBars says so in its reply to the mod's update with `"asks": 4`;
+- the tool is `Bash`, `Write` or `Edit`. Every other tool, and always `ExitPlanMode` and `EnterPlanMode`, stays with the
+  dialog on your Mac, and so does a request whose input is empty or is not an object;
+- everything an Allow would approve can be shown whole: at most 2,000 UTF-16 code units, the folder at most 300, and
+  none of these kinds of character: a control character (a newline and a tab are allowed in the text shown, never in the
+  folder), a format character, a line or paragraph separator, right-to-left text, half of a surrogate pair, a space
+  other than the plain one (such as a no-break, narrow no-break or ideographic space), the four Hangul fillers, the
+  Braille pattern blank, the object replacement character, or a character that Unicode marks as default-ignorable, which
+  a screen is meant to show as nothing. The variation selectors are among those, so a request with an emoji that carries
+  one (a warning sign followed by U+FE0F, say) stays on your Mac. A request that fails any of these is sent by its
+  tool's name only and cannot be answered from the phone.
+
+The phone shows, for a `Bash` request that holds nothing but a command (and its description), the command, as it is;
+for any other, the tool's whole input as JSON; and the folder the tool would run in.
+
+The waiting is the question's (above): the hooks beneath run first and their answer stands; then
+`GET /v1/answer/<id>` to a devTopBars that said `"asks": 4`, held up to 25 seconds each, for two hours at most. The
+answers are `{"allow":true}` and `{"allow":false}`.
+
+- **Allow approves this one call and nothing else.** The mod returns `allow` with no changed input, no rule and no
+  mode: the next request asks again. There is no "always allow" from the phone.
+- **Deny** returns `deny` with the message "Denied from the phone. Do not do this another way; if it is needed, say
+  so." The tool does not run and the session goes on with what does not need it.
+- **The id names one request**, not a command: the same command asked again has another id, and an answer is used only
+  for the request it was fetched for.
+- **The terminal stays usable and an answer there wins.** A No or an Escape there ends the turn and the waiting. After
+  a Yes there, nothing tells the mod until the tool has finished or failed; the waiting ends then, by the tool's name
+  and input. An answer from the phone that arrives after that is not used.
+- **A failure never allows.** A refusal, an error, a reply the mod cannot read, `{"gone":true}`, an empty `{}` within a
+  second, or an answer of the other kind (a question's pick) ends the waiting and leaves the request to the dialog on
+  your Mac; the text, the folder and the id then leave what the mod sends next.
+- A devTopBars that says `"asks": 3` or less is never sent the text, the folder or the id, and is never asked for an
+  answer to a tool request.
+
 
 ## Changes
 
+- **1.12.0**: sends, with each 5-hour and weekly usage figure, the second the mod first saw that figure (`read_at`).
+  A devTopBars that does not read it shows what it showed before; nothing else the mod sends changes.
+- **1.11.0**: a handoff can be started from your iPhone when devTopBars' switch "Hand off sessions from your iPhone"
+  is on (above): on devTopBars' word, and only in Apple's Terminal, the mod clears the conversation and submits the one
+  word `go`. A reply that says to type `/clear` and then `go`, in a session where the line named above was printed, now
+  reads as a handoff (`handoff`), to every devTopBars. The id of the offer (`state.hid`) is sent only to a devTopBars
+  that says `"hand": 1`; what the mod sends to one that does not is unchanged but for that reading.
+- **1.10.0**: while devTopBars asks (`"steps": 1`, above), sends the session's current step and the prompt's progress,
+  `state.step` and `state.prompt`; every update says `"reply_max": 128`, and the mod reads a reply of up to 128 bytes. What
+  the mod sends to a devTopBars that does not say `"steps"` is unchanged but for `"reply_max"`.
+- **1.9.0**: allows or denies a main-session tool request (`Bash`, `Write`, `Edit`) from your iPhone when devTopBars' switch
+  "Allow or deny tools from your iPhone" is on (above). Only then, and only to that devTopBars, the request's text and
+  folder are sent; what the mod sends to a devTopBars that does not say `"asks": 4` is unchanged.
 - **1.8.0**, the first version here since 1.6.0:
   - answers a main-session question from your iPhone when devTopBars' switch "Answer questions from your iPhone" is on
     (above). The permission-request hook now waits for that answer; every other hook is unchanged;

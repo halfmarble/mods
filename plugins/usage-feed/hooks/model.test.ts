@@ -5,6 +5,16 @@ import {
   ANSWER_WAIT_MAX_MS,
   CC_MIN_ANSWER_VERSION,
   WIRE_ANSWERS,
+  WIRE_PERMITS,
+  PERMIT_CWD_MAX,
+  PERMIT_DENY_MESSAGE,
+  PERMIT_NEVER,
+  PERMIT_TEXT_MAX,
+  PERMIT_TOOLS,
+  hasRefused,
+  permitKey,
+  permitOf,
+  permitText,
   answerWaitOver,
   answerableAsk,
   answersFrom,
@@ -45,11 +55,27 @@ import {
   emptySnap,
   hasBackground,
   isHandoff,
+  isGoHandoff,
+  sawQueuedLine,
+  queuedMark,
+  handoffIdOf,
+  handoffOffer,
+  handAtStop,
+  noteHandRow,
+  noteHandWord,
+  clearHand,
+  emptyHand,
+  CC_MIN_HANDOFF_VERSION,
+  HANDOFF_GO_TEXT,
+  HANDOFF_LINE,
+  MOD_NAME,
+  type Hand,
   keepMonitorId,
   monitorTaskId,
   MONITOR_IDS_MAX,
   fnv1a64,
   lastPart,
+  nextReadings,
   nextTabs,
   marketplaceFailure,
   parseReply,
@@ -69,6 +95,27 @@ import {
   WAIT_RACE_MS,
   UPDATE_MARKETPLACE_ARGV,
   UPDATE_PLUGIN_ARGV,
+  REPLY_MAX_BYTES,
+  STEP_CALLS_MAX,
+  clearAll,
+  clearUnasked,
+  closeCall,
+  emptyProgress,
+  isAtRest,
+  noteAgentStart,
+  noteAgentStop,
+  noteRow,
+  noteSnap,
+  readingsOf,
+  sameReadings,
+  restedAtLastSnap,
+  percentOf,
+  progressOf,
+  removeLoop,
+  stepLabel,
+  stepOf,
+  type Call,
+  type Step,
 } from './model'
 
 // Run by `claude plugin test`: the pure functions by plain calls, the hooks and the sender through the kit, whose
@@ -87,6 +134,8 @@ type Opts = {
   run?: (e: any, runs: any[]) => unknown
   // What the hooks beneath the mod return for a PermissionRequest (a decision, or a promise the test holds). Default: {}
   permission?: () => unknown
+  // The Claude Code version the engine reports. Default: 9.9.9
+  version?: string
 }
 
 // The engine beneath the mod: every call the mod makes is answered here; bodies POSTed are collected in `sent`
@@ -100,6 +149,10 @@ const wire = (on: any, o: Opts = {}) => {
     saved: undefined as any,
     runs: [] as any[],
     promptResult: {} as Record<string, unknown>,
+    // What happens while the mod's classic.UserPromptSubmit hook waits for the hooks beneath it; run once
+    duringPrompt: null as null | (() => unknown),
+    // Holds the mod's next write of the snapshot open until the promise it gives resolves; used once
+    holdSet: null as null | (() => Promise<unknown>),
     usage: {
       startedAt: NOW - 100_000,
       context: { window: 200_000, percent: 7, tokens: 14_000 },
@@ -114,24 +167,30 @@ const wire = (on: any, o: Opts = {}) => {
   let seed = o.seed
   on('state.get', (_: any, e: any, next: any) => (seed !== undefined && e.key === 'snap' ? { value: { value: seed, version: 1 } } : next(e)))
   on('state.set', (_: any, e: any, next: any) => {
-    if (e.key === 'snap') {
-      seed = undefined
-      w.saved = e.value
-    }
-    return next(e)
+    if (e.key !== 'snap') return next(e)
+    seed = undefined
+    w.saved = e.value
+    const hold = w.holdSet
+    w.holdSet = null
+    return hold ? hold().then(() => next(e)) : next(e)
   })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
   on('classic.SessionStart', () => ({}))
-  on('classic.UserPromptSubmit', () => w.promptResult)
+  on('classic.UserPromptSubmit', async () => {
+    const during = w.duringPrompt
+    w.duringPrompt = null
+    if (during) await during()
+    return w.promptResult
+  })
   for (const n of ['PostToolUse', 'PostToolUseFailure', 'PostToolBatch', 'PermissionRequest', 'Stop', 'StopFailure', 'SubagentStart', 'SubagentStop'])
     on(`classic.${n}`, () => (n === 'PermissionRequest' && o.permission ? o.permission() : {}))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('session.id', () => ({ value: w.sessionId }))
   on('session.root', () => ({ value: '/work/proj/' }))
   on('session.model', () => ({ value: 'claude-test' }))
-  on('session.version', () => ({ value: { version: '9.9.9' } }))
+  on('session.version', () => ({ value: { version: o.version ?? '9.9.9' } }))
   on('session.surfaces', () => ({ value: o.surfaces ?? [] }))
   on('session.usage', () => ({ value: w.usage }))
   on('process.run', (_: any, e: any) => {
@@ -245,7 +304,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.8.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.12.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -260,8 +319,8 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.url).toBe('http://localhost/v1/session')
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
-  expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.8.0', interactive: true, state: { main: null, agents: {} } })
+  expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.12.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -868,7 +927,7 @@ test('tabs pure: the cadence is slow after a refusal or a timeout until a read s
   expect(slowAfter({ kind: 'error' }, false)).toBe(false)
 })
 
-test('tabs pure: the reply is a JSON object whose tabs is true, in at most 64 bytes', () => {
+test('tabs pure: the reply is a JSON object whose tabs is true, in at most 128 bytes (64 before 1.10.0)', () => {
   const tabs = (t: unknown) => parseReply(t).tabs
   expect(tabs('{"tabs":true}')).toBe(true)
   expect(tabs(' { "tabs" : true } ')).toBe(true)
@@ -880,26 +939,26 @@ test('tabs pure: the reply is a JSON object whose tabs is true, in at most 64 by
   expect(tabs('not json')).toBe(false)
   expect(tabs('')).toBe(false)
   expect(tabs(undefined)).toBe(false)
-  expect(tabs(`{"tabs":true,"x":"${'y'.repeat(60)}"}`)).toBe(false)
+  expect(tabs(`{"tabs":true,"x":"${'y'.repeat(120)}"}`)).toBe(false)
 })
 
 const TOKEN = '0123456789abcdef'
 const TOKEN2 = 'fedcba9876543210'
 
 test('update pure: the reply carries a token of 16 lowercase hex digits, with or without tabs', () => {
-  expect(parseReply('{}')).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false })
-  expect(parseReply('{"tabs":true}')).toEqual({ tabs: true, wait: false, update: null, asks: false, answers: false })
-  expect(parseReply(`{"update":"${TOKEN}"}`)).toEqual({ tabs: false, wait: false, update: TOKEN, asks: false, answers: false })
-  expect(parseReply(`{"tabs":true,"update":"${TOKEN}"}`)).toEqual({ tabs: true, wait: false, update: TOKEN, asks: false, answers: false })
+  expect(parseReply('{}')).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false })
+  expect(parseReply('{"tabs":true}')).toEqual({ tabs: true, wait: false, update: null, asks: false, answers: false, permits: false })
+  expect(parseReply(`{"update":"${TOKEN}"}`)).toEqual({ tabs: false, wait: false, update: TOKEN, asks: false, answers: false, permits: false })
+  expect(parseReply(`{"tabs":true,"update":"${TOKEN}"}`)).toEqual({ tabs: true, wait: false, update: TOKEN, asks: false, answers: false, permits: false })
   for (const bad of ['0123456789ABCDEF', '0123456789abcde', '0123456789abcdef0', '0123456789abcdeg', '', ' 0123456789abcdef'])
     expect(parseReply(`{"update":"${bad}"}`).update).toBe(null)
   expect(parseReply('{"update":1234567890123456}').update).toBe(null)
   expect(parseReply('{"update":null}').update).toBe(null)
   expect(parseReply('["update"]').update).toBe(null)
-  // 65 bytes: refused whole, the token with it
-  const long = `{"update":"${TOKEN}","x":"${'y'.repeat(29)}"}`
-  expect(long.length).toBe(65)
-  expect(parseReply(long)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false })
+  // 129 bytes (the limit is 128 since 1.10.0, 64 before): refused whole, the token with it
+  const long = `{"update":"${TOKEN}","x":"${'y'.repeat(93)}"}`
+  expect(long.length).toBe(129)
+  expect(parseReply(long)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false })
   expect(parseReply(long.replace('y', '')).update).toBe(TOKEN)
 })
 
@@ -984,7 +1043,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.8.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.12.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -1449,14 +1508,14 @@ test('update: after session.end no update starts', async ($, on) => {
 })
 
 test('wait pure: the reply says wait true only as the boolean, and the longest reply fits 64 bytes', () => {
-  expect(parseReply('{"wait":true}')).toEqual({ tabs: false, wait: true, update: null, asks: false, answers: false })
+  expect(parseReply('{"wait":true}')).toEqual({ tabs: false, wait: true, update: null, asks: false, answers: false, permits: false })
   expect(parseReply('{"wait":false}').wait).toBe(false)
   expect(parseReply('{"tabs":true}').wait).toBe(false)
   expect(parseReply('{"wait":1}').wait).toBe(false)
   expect(parseReply('{"wait":"true"}').wait).toBe(false)
   const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}"}`
   expect(longest.length).toBe(53)
-  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: false, answers: false })
+  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: false, answers: false, permits: false })
 })
 
 test('asks pure: the reply says asks only as an integer of 2 or more; the longest reply is 62 bytes and parses whole', () => {
@@ -1470,11 +1529,11 @@ test('asks pure: the reply says asks only as an integer of 2 or more; the longes
   expect(asks(undefined)).toBe(false)
   const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":2}`
   expect(longest.length).toBe(62)
-  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: false })
-  // 65 bytes: refused whole, asks with it
-  const over = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":2,"x":1}`
-  expect(over.length).toBeGreaterThan(64)
-  expect(parseReply(over)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false })
+  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: false, permits: false })
+  // 129 bytes: refused whole, asks with it
+  const over = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":2,"x":"${'y'.repeat(70)}"}`
+  expect(over.length).toBeGreaterThan(128)
+  expect(parseReply(over)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false })
 })
 
 test('wait pure: the answer to a GET is select, none or bad', () => {
@@ -2060,7 +2119,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.8.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.12.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2101,7 +2160,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.8.0"', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.12.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -2132,17 +2191,17 @@ test('legacy wire: the body is byte-identical to 1.6.0\'s for the same input (a 
   const a = legacyCase('A')
   expect(a.droppedTabs).toBe(false)
   expect(V160(a.text)).toBe(LEGACY_A)
-  expect(bytes(a.text)).toBe(1109)
+  expect(bytes(a.text)).toBe(1126)
   const b = legacyCase('B')
   expect(b.droppedTabs).toBe(true)
-  expect([bytes(b.text), fnv1a64(V160(b.text))]).toEqual([8140, '3afd1b50231ea40f'])
+  expect([bytes(b.text), fnv1a64(V160(b.text))]).toEqual([8157, '3afd1b50231ea40f'])
   const c = legacyCase('C')
   expect(c.droppedTabs).toBe(false)
-  expect([bytes(c.text), fnv1a64(V160(c.text))]).toEqual([520, '8058b79d07f339b1'])
+  expect([bytes(c.text), fnv1a64(V160(c.text))]).toEqual([537, '8058b79d07f339b1'])
   expect(JSON.parse(c.text).state).not.toHaveProperty('agent_asks')
   const d = legacyCase('D')
   expect(d.droppedTabs).toBe(false)
-  expect([bytes(d.text), fnv1a64(V160(d.text))]).toEqual([1146, 'e4f283074333949d'])
+  expect([bytes(d.text), fnv1a64(V160(d.text))]).toEqual([1163, 'e4f283074333949d'])
 })
 
 const waitingSnap = { ...emptySnap(), seq: 1, main: 'waiting 1' }
@@ -2492,7 +2551,7 @@ test('surface: desktop, terminal or absent, from CLAUDE_CODE_ENTRYPOINT; interac
   await w.clock.settle()
   expect(last(w).surface).toBe('desktop')
   expect(last(w).interactive).toBe(false)
-  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
+  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
 })
 
 test('surface: terminal for cli', async ($, on) => {
@@ -2523,7 +2582,7 @@ test('surface: daemon for a background session with no entry point and no surfac
   await w.clock.settle()
   expect(last(w).surface).toBe('daemon')
   expect(last(w).interactive).toBe(true)
-  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
+  expect(Object.keys(last(w))).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'surface', 'record', 'state'])
 })
 
 test('surface: from the surfaces when there is no entry point (a desktop session after its attach)', async ($, on) => {
@@ -2563,19 +2622,19 @@ test('answer pure: the reply says answers only as an integer of 3 or more (asks 
     expect([bad, r(bad).answers]).toEqual([bad, false])
   expect(r(undefined).answers).toBe(false)
   expect(r('{"asks":3.5}').asks).toBe(false)
-  // 63 and 65 bytes: a reply is used whole up to 64 bytes and refused whole past it
+  // 127, 128 and 129 bytes: a reply is used whole up to 128 bytes (64 before 1.10.0) and refused whole past it
   const pad = (n: number) => `{"asks":3,"x":"${'y'.repeat(n)}"}`
-  const at63 = pad(63 - pad(0).length)
-  const at64 = pad(64 - pad(0).length)
-  const at65 = pad(65 - pad(0).length)
-  expect([at63.length, at64.length, at65.length]).toEqual([63, 64, 65])
+  const at63 = pad(127 - pad(0).length)
+  const at64 = pad(128 - pad(0).length)
+  const at65 = pad(129 - pad(0).length)
+  expect([at63.length, at64.length, at65.length]).toEqual([127, 128, 129])
   expect(r(at63).answers).toBe(true)
   expect(r(at64).answers).toBe(true)
-  expect(r(at65)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false })
+  expect(r(at65)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false })
   // the longest reply the app sends, asks 3 in the place of asks 2, is still 62 bytes
   const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":3}`
   expect(longest.length).toBe(62)
-  expect(r(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: true })
+  expect(r(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: true, permits: false })
 })
 
 test('answer pure: askIdOf is 16 lowercase hex digits and changes with each part', () => {
@@ -3249,4 +3308,3517 @@ test('answer: an app that first says asks 3 while the question waits on the hook
   expect(r.decision.updatedInput.answers).toEqual({ 'Which letter?': 'A', 'Which colours?': 'Green' })
   expect(gets(w).length).toBe(1)
   await w.clock.settle()
+})
+
+// ---------------------------------------------------------------- allowing or denying a tool from the phone
+
+const CMD = 'git branch -D old'
+const PERMIT_EVENT = (extra: object = {}) => ({ tool_name: 'Bash', tool_input: { command: CMD }, cwd: '/work/proj/sub', ...extra })
+const BARE = { kind: 'permission', tool: 'Bash' }
+
+test('permit pure: the lists, the bounds and the deny message', () => {
+  expect([...PERMIT_TOOLS]).toEqual(['Bash', 'Write', 'Edit'])
+  expect([...PERMIT_NEVER]).toEqual(['ExitPlanMode', 'EnterPlanMode'])
+  for (const never of PERMIT_NEVER) expect([never, PERMIT_TOOLS.includes(never)]).toEqual([never, false])
+  expect([PERMIT_TEXT_MAX, PERMIT_CWD_MAX]).toEqual([2000, 300])
+  expect(PERMIT_DENY_MESSAGE).toBe('Denied from the phone. Do not do this another way; if it is needed, say so.')
+  expect(WIRE_PERMITS).toEqual({ questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL, ids: true, permits: true })
+})
+
+test('permit pure: a Bash command alone, or with a description, is shown as the command itself', () => {
+  expect(permitText('Bash', { command: 'ls -la' })).toBe('ls -la')
+  expect(permitText('Bash', { command: 'ls -la', description: 'Something else entirely' })).toBe('ls -la')
+  expect(permitText('Bash', { command: 'a\n\tb && c' })).toBe('a\n\tb && c')
+  expect(permitText('Bash', { command: 'echo é 字 😀' })).toBe('echo é 字 😀')
+  expect(permitText('Bash', { command: ' ' })).toBe(' ')
+})
+
+test('permit pure: a Bash with any other key, and every other listed tool, is shown as its whole input', () => {
+  for (const extra of [{ timeout: 5000 }, { run_in_background: true }, { dangerouslyDisableSandbox: true }, { a_key_of_a_later_version: 1 }]) {
+    const input = { command: 'ls', description: 'd', ...extra }
+    expect(permitText('Bash', input)).toBe(JSON.stringify(input, null, 1))
+  }
+  expect(permitText('Bash', { command: 'sleep 60', run_in_background: true })).toBe('{\n "command": "sleep 60",\n "run_in_background": true\n}')
+  // a command that is not a string, or no command at all: the whole input, never a guess
+  expect(permitText('Bash', { command: 7 })).toBe('{\n "command": 7\n}')
+  expect(permitText('Bash', { description: 'only this' })).toBe('{\n "description": "only this"\n}')
+  expect(permitText('Write', { file_path: '/work/a.txt', content: 'one\ntwo\n' })).toBe('{\n "file_path": "/work/a.txt",\n "content": "one\\ntwo\\n"\n}')
+  // an Edit: the four keys of its request, whole and in their order
+  expect(permitText('Edit', { file_path: '/work/a.txt', old_string: 'beta', new_string: 'gamma', replace_all: false })).toBe(
+    '{\n "file_path": "/work/a.txt",\n "old_string": "beta",\n "new_string": "gamma",\n "replace_all": false\n}',
+  )
+})
+
+test('permit pure: a tool off the list, a named tool, and an input that is not an object or is empty are never answerable', () => {
+  const input = { command: 'ls', file_path: '/x', plan: 'p' }
+  for (const tool of ['MultiEdit', 'NotebookEdit', 'edit', 'Edit ', 'Read', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', 'bash', 'BASH', 'Bash ', '', 'mcp__x__Bash', 'mcp__x__Edit', 7, null, undefined, ['Bash']])
+    expect([tool, permitText(tool, input)]).toEqual([tool, null])
+  for (const tool of ['Bash', 'Write', 'Edit'])
+    for (const bad of [null, undefined, 'ls', 7, true, [], ['ls'], {}]) expect([tool, bad, permitText(tool, bad)]).toEqual([tool, bad, null])
+  // an empty command shows nothing
+  expect(permitText('Bash', { command: '' })).toBeNull()
+  expect(permitText('Bash', { command: '', description: 'd' })).toBeNull()
+})
+
+test('permit pure: a tool named in PERMIT_NEVER is not answerable even while the list holds it', () => {
+  const list = PERMIT_TOOLS as string[]
+  const before = list.length
+  list.push('Zzz', ...PERMIT_NEVER)
+  try {
+    // the control: the list is what permitText reads
+    expect(permitText('Zzz', { plan: 'p' })).toBe(JSON.stringify({ plan: 'p' }, null, 1))
+    for (const never of PERMIT_NEVER) expect([never, permitText(never, { plan: 'p' })]).toEqual([never, null])
+  } finally {
+    list.length = before
+  }
+  expect([...PERMIT_TOOLS]).toEqual(['Bash', 'Write', 'Edit'])
+})
+
+test('permit pure: the text is never cut: 2,000 units is answerable, 2,001 is not', () => {
+  expect(permitText('Bash', { command: 'a'.repeat(2000) })?.length).toBe(2000)
+  expect(permitText('Bash', { command: 'a'.repeat(2001) })).toBeNull()
+  // the same for the whole-input form: its length is the JSON text's
+  const fit = (n: number) => ({ file_path: '/f', content: 'c'.repeat(n) })
+  const base = JSON.stringify(fit(0), null, 1).length
+  expect(permitText('Write', fit(2000 - base))?.length).toBe(2000)
+  expect(permitText('Write', fit(2001 - base))).toBeNull()
+  const fitEdit = (n: number) => ({ file_path: '/f', old_string: 'o', new_string: 'n'.repeat(n), replace_all: false })
+  const baseEdit = JSON.stringify(fitEdit(0), null, 1).length
+  expect(permitText('Edit', fitEdit(2000 - baseEdit))?.length).toBe(2000)
+  expect(permitText('Edit', fitEdit(2001 - baseEdit))).toBeNull()
+  // an emoji is two units
+  expect(permitText('Bash', { command: '😀'.repeat(1000) })?.length).toBe(2000)
+  expect(permitText('Bash', { command: `a${'😀'.repeat(1000)}` })).toBeNull()
+})
+
+// One sample or more of each refused class. raw: JSON.stringify leaves it as it is (so the whole-input form is refused
+// too); not raw: it writes an escape, which is shown as that escape
+const REFUSED_SAMPLES: [string, string, boolean][] = [
+  ['Cc bell', '\u0007', false],
+  ['Cc carriage return', '\r', false],
+  ['Cc escape', '\u001b', false],
+  ['Cc nul', '\u0000', false],
+  ['Cc delete', '\u007f', true],
+  ['Cc next line (C1)', '\u0085', true],
+  ['Cf zero-width space', '​', true],
+  ['Cf right-to-left override', '‮', true],
+  ['Cf right-to-left mark', '‏', true],
+  ['Cf left-to-right isolate', '⁦', true],
+  ['Cf byte order mark', '﻿', true],
+  ['Cf soft hyphen', '­', true],
+  ['Cf tag letter', '\u{e0041}', true],
+  ['Zl line separator', ' ', true],
+  ['Zp paragraph separator', ' ', true],
+  ['Zs no-break space', '\u00a0', true],
+  ['Zs Ogham space mark', '\u1680', true],
+  ['Zs en quad', '\u2000', true],
+  ['Zs hair space', '\u200a', true],
+  ['Zs narrow no-break space', '\u202f', true],
+  ['Zs medium mathematical space', '\u205f', true],
+  ['Zs ideographic space', '\u3000', true],
+  ['Lo Hangul choseong filler', '\u115f', true],
+  ['Lo Hangul jungseong filler', '\u1160', true],
+  ['Lo Hangul filler', '\u3164', true],
+  ['Lo halfwidth Hangul filler', '\uffa0', true],
+  ['So Braille pattern blank', '\u2800', true],
+  ['So object replacement character', '\ufffc', true],
+  ['DI combining grapheme joiner (Mn)', '\u034f', true],
+  ['DI Khmer vowel inherent AQ (Mn)', '\u17b4', true],
+  ['DI Mongolian free variation selector one (Mn)', '\u180b', true],
+  ['DI variation selector-1 (Mn)', '\ufe00', true],
+  ['DI variation selector-16 (Mn)', '\ufe0f', true],
+  ['DI variation selector-17 (Mn, astral)', '\u{e0100}', true],
+  ['DI unassigned U+2065', '\u2065', true],
+  ['DI unassigned U+FFF0', '\ufff0', true],
+  ['DI unassigned U+E0000 (astral)', '\u{e0000}', true],
+  ['R Hebrew letter', 'א', true],
+  ['R Hebrew presentation form', 'יִ', true],
+  ['R Phoenician (astral)', '\u{10900}', true],
+  ['R Adlam (astral)', '\u{1e900}', true],
+  ['AL Arabic letter', 'ا', true],
+  ['AL Syriac letter', 'ܐ', true],
+  ['AL Arabic presentation form', 'ﺍ', true],
+  ['AN Arabic-Indic digit', '٠', true],
+  ['AN Arabic number sign', '؀', true],
+  ['a lone high surrogate', '\ud83d', false],
+  ['a lone low surrogate', '\ude00', false],
+]
+
+test('permit pure: a text with a refused character is not answerable, one sample or more of each class', () => {
+  for (const [name, c, raw] of REFUSED_SAMPLES) {
+    expect([name, permitText('Bash', { command: `echo a${c}b` })]).toEqual([name, null])
+    expect([name, permitText('Bash', { command: c })]).toEqual([name, null])
+    expect([name, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false)]).toEqual([name, true, true])
+    const whole = permitText('Write', { file_path: '/f', content: `a${c}b` })
+    if (raw) expect([name, whole]).toEqual([name, null])
+    else {
+      // what is shown is the escape JSON.stringify wrote: no refused character is left in it
+      expect([name, typeof whole, hasRefused(whole ?? '\u0007', true)]).toEqual([name, 'string', false])
+      expect([name, whole?.includes('\\u') || whole?.includes('\\r')]).toEqual([name, true])
+    }
+    // in a key, too
+    expect([name, raw, permitText('Write', { [`k${c}`]: 1 }) === null]).toEqual([name, raw, raw])
+  }
+  // newline and tab are allowed in a text, and in nothing else
+  expect([hasRefused('a\n\tb', true), hasRefused('a\nb', false), hasRefused('a\tb', false)]).toEqual([false, true, true])
+  // ordinary text of other scripts, the plain space, combining marks (Mn, Mc, Me) that are neither inside the
+  // right-to-left blocks nor default-ignorable, the kin of the five refused by number (a Hangul syllable, a leading
+  // jamo, a compatibility jamo, a halfwidth jamo, a Braille pattern with a dot), the replacement character U+FFFD, four
+  // characters whose names say blank, null or filler and that are not default-ignorable (U+1D159, U+13441, U+13442,
+  // U+16FE4), and a sign that can be an emoji, without a variation selector, are not refused
+  for (const fine of ['plain', 'éüñ', '字漢', 'Жд', 'αβ', '😀', ' ', 'a b', 'e\u0301', '\u0915\u0903', 'a\u20dd', '\ud55c', '\u1100', '\u3131', '\uffa1', '\u2801', '\ufffd', '\u{1d159}', '\u{13441}', '\u{13442}', 'a\u{16fe4}', '\u26a0', '\u2764'])
+    expect([fine, hasRefused(fine, false), permitText('Bash', { command: fine })]).toEqual([fine, false, fine])
+})
+
+test('permit pure: every space other than the plain one is refused, in a text, a folder and a key; the plain one is not', () => {
+  // general category Zs, all of it but U+0020
+  const spaces = [0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x202f, 0x205f, 0x3000]
+  for (const cp of spaces) {
+    const c = String.fromCodePoint(cp)
+    expect([cp, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false), hasRefused(c, true)]).toEqual([cp, true, true, true])
+    expect([cp, permitText('Bash', { command: `rm -rf a${c}b` })]).toEqual([cp, null])
+    expect([cp, permitText('Edit', { file_path: `/f${c}g`, old_string: 'o', new_string: 'n' })]).toEqual([cp, null])
+    expect([cp, permitText('Write', { [`k${c}`]: 1 })]).toEqual([cp, null])
+    expect([cp, permitOf(PERMIT_EVENT({ cwd: `/w/a${c}b` }))]).toEqual([cp, null])
+  }
+  // the same requests with the plain space are answerable
+  expect(permitText('Bash', { command: 'rm -rf a b' })).toBe('rm -rf a b')
+  expect(permitText('Edit', { file_path: '/f g', old_string: 'o', new_string: 'n' })).toBe('{\n "file_path": "/f g",\n "old_string": "o",\n "new_string": "n"\n}')
+  expect(permitOf(PERMIT_EVENT({ cwd: '/w/a b' }))).toEqual({ text: CMD, cwd: '/w/a b' })
+  // a newline or a tab beside a plain space stays allowed in a text
+  expect(permitText('Bash', { command: 'a b\n\tc d' })).toBe('a b\n\tc d')
+})
+
+test('permit pure: the Hangul fillers and the Braille pattern blank are refused, in a text, a folder and a key; the code points beside them are not', () => {
+  // not spaces in Unicode (general category Lo, and So for the last), refused by number: they draw as nothing or as a blank
+  const blanks = [0x115f, 0x1160, 0x3164, 0xffa0, 0x2800]
+  for (const cp of blanks) {
+    const c = String.fromCodePoint(cp)
+    expect([cp, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false), hasRefused(c, true)]).toEqual([cp, true, true, true])
+    expect([cp, permitText('Bash', { command: `rm -rf a${c}b` })]).toEqual([cp, null])
+    expect([cp, permitText('Edit', { file_path: `/f${c}g`, old_string: 'o', new_string: 'n' })]).toEqual([cp, null])
+    expect([cp, permitText('Write', { [`k${c}`]: 1 })]).toEqual([cp, null])
+    expect([cp, permitOf(PERMIT_EVENT({ cwd: `/w/a${c}b` }))]).toEqual([cp, null])
+  }
+  // the eight code points next to them stay answerable, in a text, a folder and a key (U+115F and U+1160 are side by
+  // side, so each of those two has one such neighbour, on its outer side)
+  const beside = [0x115e, 0x1161, 0x3163, 0x3165, 0xff9f, 0xffa1, 0x27ff, 0x2801]
+  for (const cp of beside) {
+    const c = String.fromCodePoint(cp)
+    expect([cp, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false), hasRefused(c, true)]).toEqual([cp, false, false, false])
+    expect([cp, permitText('Bash', { command: `rm -rf a${c}b` })]).toEqual([cp, `rm -rf a${c}b`])
+    expect([cp, permitText('Write', { [`k${c}`]: 1 }) === null]).toEqual([cp, false])
+    expect([cp, permitOf(PERMIT_EVENT({ cwd: `/w/a${c}b` }))]).toEqual([cp, { text: CMD, cwd: `/w/a${c}b` }])
+  }
+})
+
+test('permit pure: the object replacement character and the default-ignorable characters are refused, in a text, a folder and a key; the code points beside them are not', () => {
+  // U+FFFC (So) is refused by number; the rest by Unicode's property Default_Ignorable_Code_Point, walked here as the
+  // seventeen ranges Unicode 17 gives it (4,174 code points; the format characters and the Hangul fillers among them
+  // were refused before). A later Unicode may add to the property, never to this list
+  const ranges: [number, number][] = [[0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xfff8], [0x1bca0, 0x1bca3], [0x1d173, 0x1d17a], [0xe0000, 0xe0fff]]
+  let count = 0
+  const allowed: number[] = []
+  for (const [from, to] of ranges)
+    for (let cp = from; cp <= to; cp++) {
+      count++
+      if (!hasRefused(String.fromCodePoint(cp), false)) allowed.push(cp)
+    }
+  expect([count, allowed]).toEqual([4174, []])
+  // U+FFFC and the ends of each run of code points the property adds to what was refused, in a text, a folder and a key
+  const added = [0xfffc, 0x34f, 0x17b4, 0x17b5, 0x180b, 0x180d, 0x180f, 0x2065, 0xfe00, 0xfe0f, 0xfff0, 0xfff8, 0xe0000, 0xe0002, 0xe001f, 0xe0080, 0xe0100, 0xe01ef, 0xe0fff]
+  for (const cp of added) {
+    const c = String.fromCodePoint(cp)
+    expect([cp, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false), hasRefused(c, true)]).toEqual([cp, true, true, true])
+    expect([cp, permitText('Bash', { command: `rm -rf a${c}b` })]).toEqual([cp, null])
+    expect([cp, permitText('Edit', { file_path: `/f${c}g`, old_string: 'o', new_string: 'n' })]).toEqual([cp, null])
+    expect([cp, permitText('Write', { [`k${c}`]: 1 })]).toEqual([cp, null])
+    expect([cp, permitOf(PERMIT_EVENT({ cwd: `/w/a${c}b` }))]).toEqual([cp, null])
+  }
+  // an emoji that carries the variation selector U+FE0F is refused; the same sign without the selector is not
+  const sign = String.fromCodePoint(0x26a0)
+  expect(permitText('Bash', { command: `echo ${sign}${String.fromCodePoint(0xfe0f)}` })).toBeNull()
+  expect(permitText('Bash', { command: `echo ${sign}` })).toBe(`echo ${sign}`)
+  // the code points next to those runs that no class refuses stay answerable, in a text, a folder and a key, and so do
+  // the replacement character and four characters whose names say blank, null or filler
+  const beside = [0x34e, 0x350, 0x17b3, 0x17b6, 0x180a, 0x1810, 0xfe10, 0xffef, 0xfffd, 0xdfffd, 0xe1000, 0x1d159, 0x13441, 0x13442, 0x16fe4]
+  for (const cp of beside) {
+    const c = String.fromCodePoint(cp)
+    expect([cp, hasRefused(`a${c}b`, true), hasRefused(`a${c}b`, false), hasRefused(c, true)]).toEqual([cp, false, false, false])
+    expect([cp, permitText('Bash', { command: `rm -rf a${c}b` })]).toEqual([cp, `rm -rf a${c}b`])
+    expect([cp, permitText('Write', { [`k${c}`]: 1 }) === null]).toEqual([cp, false])
+    expect([cp, permitOf(PERMIT_EVENT({ cwd: `/w/a${c}b` }))]).toEqual([cp, { text: CMD, cwd: `/w/a${c}b` }])
+  }
+})
+
+test('permit pure: two surrogate halves with only newlines or tabs between them are two lone halves, refused', () => {
+  for (const between of ['\n', '\t', '\n\n\t', '\t\n'])
+    expect([between, permitText('Bash', { command: `echo \ud83d${between}\ude00` })]).toEqual([between, null])
+  expect(permitText('Bash', { command: 'echo \ud83d\n\ude00', description: 'd' })).toBeNull()
+  // a whole pair on each side of a newline or a tab is fine, and so are the newline and the tab themselves
+  expect(permitText('Bash', { command: 'echo 😀\n😀\t😀' })).toBe('echo 😀\n😀\t😀')
+  expect(permitText('Bash', { command: 'a\n\n\tb' })).toBe('a\n\n\tb')
+})
+
+test('permit pure: permitOf gives the text and the folder, and null without a usable folder or tool name', () => {
+  expect(permitOf(PERMIT_EVENT())).toEqual({ text: CMD, cwd: '/work/proj/sub' })
+  expect(permitOf(PERMIT_EVENT({ tool_name: 'Write', tool_input: { file_path: 'a', content: 'b' } }))).toEqual({
+    text: '{\n "file_path": "a",\n "content": "b"\n}',
+    cwd: '/work/proj/sub',
+  })
+  expect(permitOf(PERMIT_EVENT({ tool_name: 'Edit', tool_input: { file_path: 'a', old_string: 'b', new_string: 'c', replace_all: true } }))).toEqual({
+    text: '{\n "file_path": "a",\n "old_string": "b",\n "new_string": "c",\n "replace_all": true\n}',
+    cwd: '/work/proj/sub',
+  })
+  // only tool_name, tool_input and cwd are read
+  expect(permitOf(PERMIT_EVENT({ agent_id: 'a1', permission_mode: 'auto', anything: { else: 1 } }))).toEqual({ text: CMD, cwd: '/work/proj/sub' })
+  expect(permitOf(PERMIT_EVENT({ cwd: '/'.repeat(300) }))?.cwd.length).toBe(300)
+  for (const cwd of [undefined, null, '', 7, ['/w'], '/'.repeat(301), '/w\nx', '/w\tx', ...REFUSED_SAMPLES.map(x => `/w/${x[1]}`)])
+    expect([cwd, permitOf(PERMIT_EVENT({ cwd }))]).toEqual([cwd, null])
+  for (const e of [null, undefined, 'x', 7, [], {}, { cwd: '/w' }, { tool_name: 'Bash', cwd: '/w' }, PERMIT_EVENT({ tool_name: 'Read' }), PERMIT_EVENT({ tool_input: {} })])
+    expect([e, permitOf(e)]).toEqual([e, null])
+})
+
+test('permit pure: the id names one request: it changes with the tool, the input, the time and the counter', () => {
+  const base = { sessionId: 's', askKey: '', nowMs: 5, counter: 1, questions: ['Bash', { command: CMD }] as unknown }
+  const id = askIdOf(base)
+  expect(/^[0-9a-f]{16}$/.test(id)).toBe(true)
+  expect(askIdOf({ ...base })).toBe(id)
+  for (const other of [{ counter: 2 }, { nowMs: 6 }, { sessionId: 't' }, { questions: ['Write', { command: CMD }] }, { questions: ['Bash', { command: `${CMD} ` }] }])
+    expect([other, askIdOf({ ...base, ...other }) === id]).toEqual([other, false])
+  // what the id is made over is what a PostToolUse is compared with
+  expect(permitKey('Bash', { command: CMD })).toBe(JSON.stringify(['Bash', { command: CMD }]))
+  expect(permitKey('Bash', { command: CMD })).not.toBe(permitKey('Bash', { command: CMD, timeout: 1 }))
+  expect(permitKey('Bash', { command: CMD })).not.toBe(permitKey('Write', { command: CMD }))
+  const loop: Record<string, unknown> = {}
+  loop.self = loop
+  expect(permitKey('Bash', loop)).toBe('')
+})
+
+test('permit pure: the answer reply is {"allow":true} or {"allow":false}, only that key and a boolean', () => {
+  expect(parseAnswerReply('{"allow":true}')).toEqual({ kind: 'permit', allow: true })
+  expect(parseAnswerReply('{"allow":false}')).toEqual({ kind: 'permit', allow: false })
+  expect(parseAnswerReply(' { "allow" : true } ')).toEqual({ kind: 'permit', allow: true })
+  for (const bad of ['{"allow":1}', '{"allow":0}', '{"allow":"true"}', '{"allow":null}', '{"allow":[true]}', '{"allow":true,"x":1}', '{"allow":true,"pick":[[0]]}', '{"allow":true,"gone":true}', '{"Allow":true}', '[{"allow":true}]', 'true'])
+    expect([bad, parseAnswerReply(bad)]).toEqual([bad, { kind: 'bad' }])
+  // the other replies are as they were
+  expect(parseAnswerReply('{}')).toEqual({ kind: 'none' })
+  expect(parseAnswerReply('{"gone":true}')).toEqual({ kind: 'gone' })
+  expect(parseAnswerReply('{"pick":[[0]]}')).toEqual({ kind: 'pick', pick: [[0]] })
+})
+
+test('permit pure: the reply says permits only as an integer of 4 or more', () => {
+  const r = (t: unknown) => parseReply(t)
+  expect([r('{"asks":3}').answers, r('{"asks":3}').permits]).toEqual([true, false])
+  expect([r('{"asks":4}').asks, r('{"asks":4}').answers, r('{"asks":4}').permits]).toEqual([true, true, true])
+  expect(r('{"asks":5}').permits).toBe(true)
+  for (const bad of ['{"asks":4.5}', '{"asks":"4"}', '{"asks":null}', '{"asks":true}', '{"asks":[4]}', '{}', '{"asks":2}', 'not json'])
+    expect([bad, r(bad).permits]).toEqual([bad, false])
+  const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":4}`
+  expect(longest.length).toBe(62)
+  expect(r(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: true, permits: true })
+})
+
+const PERMIT_ASK: Ask = { kind: 'permission', tool: 'Bash', text: CMD, cwd: '/work/proj', id: '0123456789abcdef' }
+const permitUpdate = (main: Ask, agents: Record<string, Ask> = {}): ReturnType<typeof buildUpdate> =>
+  buildUpdate({ ...emptySnap(), main: 'waiting 1' }, true, recOf(), 2, false, null, null, { asks: { main, agents } })
+const askIn = (text: string) => JSON.parse(text).state.ask
+
+test('permit pure: the text, the folder and the id go only to an app that takes permits; every other wire gets the tool\'s name', () => {
+  expect(askIn(updateText(permitUpdate(PERMIT_ASK), WIRE_PERMITS).text)).toEqual(PERMIT_ASK)
+  for (const wire of [WIRE_ANSWERS, WIRE_FULL, WIRE_LEGACY, undefined]) {
+    const text = updateText(permitUpdate(PERMIT_ASK), wire).text
+    expect(askIn(text)).toEqual(BARE)
+    expect([text.includes(CMD), text.includes('/work/proj'), text.includes('0123456789abcdef')]).toEqual([false, false, false])
+  }
+  // a permission that is not a permit is the same text on every wire
+  const plain = updateText(permitUpdate(BARE as Ask), WIRE_PERMITS).text
+  for (const wire of [WIRE_ANSWERS, WIRE_FULL]) expect(updateText(permitUpdate(BARE as Ask), wire).text).toBe(plain)
+  // an app that takes permits serves answers too: a question keeps its id there
+  expect(askIn(updateText(permitUpdate({ ...ASKED, id: 'fedcba9876543210' } as Ask), WIRE_PERMITS).text).id).toBe('fedcba9876543210')
+})
+
+test('permit pure: past the body limit the text, the folder and the id are dropped together, never cut', () => {
+  const long: Ask = { ...PERMIT_ASK, text: 'x'.repeat(2000) } as Ask
+  const bareLength = updateText(permitUpdate(BARE as Ask), WIRE_PERMITS).text.length
+  const whole = updateText(permitUpdate(long), WIRE_PERMITS).text
+  expect(askIn(whole)).toEqual(long)
+  // a limit the bare ask fits and the permit does not, by one byte and by many
+  for (const bodyMax of [whole.length - 1, bareLength + 1000, bareLength]) {
+    const text = updateText(permitUpdate(long), { ...WIRE_PERMITS, bodyMax }).text
+    expect([bodyMax, askIn(text)]).toEqual([bodyMax, BARE])
+    expect([bodyMax, text.includes('xxxx')]).toEqual([bodyMax, false])
+  }
+  // exactly at the limit it goes whole
+  expect(askIn(updateText(permitUpdate(long), { ...WIRE_PERMITS, bodyMax: whole.length }).text)).toEqual(long)
+  // the subagents' asks go before the permit does
+  const agents = { a1: ASKED }
+  const withAgents = updateText(permitUpdate(long, agents), WIRE_PERMITS).text
+  const kept = JSON.parse(updateText(permitUpdate(long, agents), { ...WIRE_PERMITS, bodyMax: withAgents.length - 1 }).text).state
+  expect([kept.agent_asks, kept.ask]).toEqual([undefined, long])
+})
+
+// The mod through the kit: a terminal session, an app that says asks 4, and the app's GET /v1/answer/<id>
+const ASK4 = replyOf('{"asks":4}')
+const ALLOW = replyOf('{"allow":true}')
+const DENY = replyOf('{"allow":false}')
+const permReq = ($: any, extra: object = {}) => $.classic.PermissionRequest(PERMIT_EVENT(extra))
+const permissionAsks = (w: ReturnType<typeof wire>) => posts(w).filter(s => s.body.state?.ask?.kind === 'permission').map(s => s.body.state.ask)
+const noPermitSent = (w: ReturnType<typeof wire>) => {
+  for (const s of posts(w)) {
+    const state = JSON.stringify(s.body.state ?? null)
+    expect([state.includes('"text"'), state.includes('"cwd"'), state.includes('"id"'), state.includes(CMD)]).toEqual([false, false, false, false])
+  }
+}
+
+test('permit: an allow from the app allows this one call and nothing else', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+  await ready($, w)
+  const r = await permReq($)
+  expect(r).toEqual({ decision: { behavior: 'allow' } })
+  expect(gets(w).length).toBe(1)
+  expect(gets(w)[0]!.path).toBe(SOCK)
+  expect(gets(w)[0]!.init).toMatchObject({ method: 'GET', timeoutMs: 30000 })
+  await w.clock.settle()
+  const ask = permissionAsks(w).find(a => a.id !== undefined)
+  expect(ask).toEqual({ kind: 'permission', tool: 'Bash', text: CMD, cwd: '/work/proj/sub', id: ask.id })
+  expect(/^[0-9a-f]{16}$/.test(ask.id)).toBe(true)
+  expect(gets(w)[0]!.init.url).toBe(`http://localhost/v1/answer/${ask.id}`)
+  // answered: the main thread is busy and its ask is gone, with no event of the tool's needed for that
+  const last = posts(w).pop()!.body.state
+  expect([word(last.main), last.ask]).toEqual(['busy', null])
+  // nothing of the request is kept in $.state
+  expect([JSON.stringify(w.saved).includes(CMD), /[0-9a-f]{16}/.test(JSON.stringify(w.saved))]).toEqual([false, false])
+})
+
+test('permit: a deny from the app denies with the fixed message and no interrupt, and the main thread is busy after it', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? DENY : ASK4) })
+  await ready($, w)
+  const r = await permReq($)
+  expect(r).toEqual({ decision: { behavior: 'deny', message: 'Denied from the phone. Do not do this another way; if it is needed, say so.' } })
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+  const last = posts(w).pop()!.body.state
+  expect([word(last.main), last.ask]).toEqual(['busy', null])
+})
+
+test('permit: a Write request is shown as its whole input and allowed the same way', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+  await ready($, w)
+  const input = { file_path: '/work/proj/a.txt', content: 'one\ntwo\n' }
+  expect(await permReq($, { tool_name: 'Write', tool_input: input })).toEqual({ decision: { behavior: 'allow' } })
+  await w.clock.settle()
+  expect(permissionAsks(w).find(a => a.id !== undefined)).toMatchObject({ tool: 'Write', text: JSON.stringify(input, null, 1), cwd: '/work/proj/sub' })
+})
+
+const EDIT_INPUT = { file_path: '/work/proj/a.txt', old_string: 'beta', new_string: 'gamma', replace_all: false }
+
+test('permit: an Edit request is shown as its whole input and allowed the same way', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+  await ready($, w)
+  expect(await permReq($, { tool_name: 'Edit', tool_input: EDIT_INPUT })).toEqual({ decision: { behavior: 'allow' } })
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+  expect(permissionAsks(w).find(a => a.id !== undefined)).toMatchObject({ tool: 'Edit', text: JSON.stringify(EDIT_INPUT, null, 1), cwd: '/work/proj/sub' })
+})
+
+test('permit: an Edit request is denied from the phone with the fixed message', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? DENY : ASK4) })
+  await ready($, w)
+  expect(await permReq($, { tool_name: 'Edit', tool_input: EDIT_INPUT })).toEqual({ decision: { behavior: 'deny', message: PERMIT_DENY_MESSAGE } })
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+})
+
+test('permit: an Edit\'s wait is not ended by a PostToolUse of another Edit or of another tool with the same input', async ($, on) => {
+  const h = holder()
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+  await ready($, w)
+  const p = permReq($, { tool_name: 'Edit', tool_input: EDIT_INPUT })
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+  await tool($, { tool_name: 'Edit', tool_input: { ...EDIT_INPUT, replace_all: true } })
+  await tool($, { tool_name: 'Edit', tool_input: { ...EDIT_INPUT, new_string: 'gamma ' } })
+  await tool($, { tool_name: 'Write', tool_input: EDIT_INPUT })
+  await toolFail($, { tool_name: 'Edit', tool_input: { file_path: EDIT_INPUT.file_path } })
+  await tool($, { tool_name: 'Edit', tool_input: EDIT_INPUT, agent_id: 'a1' })
+  await w.clock.settle()
+  h.release(DENY)
+  expect(await p).toEqual({ decision: { behavior: 'deny', message: PERMIT_DENY_MESSAGE } })
+  await w.clock.settle()
+})
+
+for (const [name, stopIt] of [
+  ['having run: a Yes at the terminal (PostToolUse of the same Edit)', ($: any) => tool($, { tool_name: 'Edit', tool_input: { ...EDIT_INPUT } })],
+  ['having failed (PostToolUseFailure of the same Edit)', ($: any) => toolFail($, { tool_name: 'Edit', tool_input: { ...EDIT_INPUT } })],
+] as [string, ($: any) => Promise<unknown>][])
+  test(`permit: an Edit ${name} ends the wait, and an allow that arrives after it is not used`, async ($, on) => {
+    const h = holder()
+    const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+    await ready($, w)
+    const p = permReq($, { tool_name: 'Edit', tool_input: EDIT_INPUT })
+    await w.clock.settle()
+    expect(gets(w).length).toBe(1)
+    await stopIt($)
+    await w.clock.settle()
+    h.release(ALLOW)
+    expect(await p).toEqual({})
+    await w.clock.settle()
+  })
+
+test('permit: after a {} that held 25 s the next GET follows; an allow ends the loop', async ($, on) => {
+  const h = holder()
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+  await ready($, w)
+  const p = permReq($)
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+  await w.clock.advance(25_000)
+  h.release(replyOf('{}'))
+  await w.clock.settle()
+  expect(gets(w).length).toBe(2)
+  expect(gets(w)[1]!.init.url).toBe(gets(w)[0]!.init.url)
+  h.release(ALLOW)
+  expect(await p).toEqual({ decision: { behavior: 'allow' } })
+  expect(gets(w).length).toBe(2)
+  await w.clock.settle()
+})
+
+test('permit: while every heartbeat send fails, a wait that began goes on: the text, the folder and the id stay on the sends, the next GET follows a {} and a later allow is taken', async ($, on) => {
+  const h = holder()
+  let said: unknown = ASK4
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : said) })
+  await ready($, w)
+  const p = permReq($)
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+  const whole = permissionAsks(w).pop()
+  expect(whole).toEqual({ kind: 'permission', tool: 'Bash', text: CMD, cwd: '/work/proj/sub', id: whole.id })
+  said = replyOf('{}', 500)
+  const before = posts(w).length
+  await w.clock.advance(25_000)
+  await w.clock.settle()
+  expect(posts(w).length).toBeGreaterThan(before + 1)
+  for (const s of posts(w).slice(before)) expect(s.body.state.ask).toEqual(whole)
+  h.release(replyOf('{}'))
+  await w.clock.settle()
+  expect(gets(w).length).toBe(2)
+  h.release(ALLOW)
+  expect(await p).toEqual({ decision: { behavior: 'allow' } })
+  await w.clock.settle()
+})
+
+test('permit: the same command asked again is another request with another id', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? replyOf('{"gone":true}') : ASK4) })
+  await ready($, w)
+  await permReq($)
+  await permReq($)
+  const urls = gets(w).map(g => g.init.url)
+  expect(urls.length).toBe(2)
+  expect(urls[0]).not.toBe(urls[1])
+  await w.clock.settle()
+})
+
+for (const [name, reply] of [
+  ['an app that says nothing of asks', ok],
+  ['an app that says asks 2', ASKS_REPLY],
+  ['an app that says asks 3', ASK3],
+] as [string, unknown][])
+  test(`permit: ${name} gets the tool's name only and is never asked for an answer`, async ($, on) => {
+    const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : reply) })
+    await ready($, w)
+    expect(await permReq($)).toEqual({})
+    await w.clock.settle()
+    await w.clock.advance(10_000)
+    await w.clock.settle()
+    expect(gets(w).length).toBe(0)
+    expect(permissionAsks(w).length).toBeGreaterThan(0)
+    for (const a of permissionAsks(w)) expect(a).toEqual(BARE)
+    noPermitSent(w)
+  })
+
+test('permit: with an app at level 3 beside one at level 4, only the second gets the text and only it is asked', { options: { extraBundleIds: 'com.a.b' } }, async ($, on) => {
+  const SOCK4 = '/home/t/Library/Containers/com.a.b/Data/m.sock'
+  // the level 3 app was never given the id: asked, it would say gone, which ends a wait
+  const w = wire(on, {
+    home: CLI,
+    fetch: e => (e.init?.socketPath === SOCK4 ? (isGet(e) ? ALLOW : ASK4) : isGet(e) ? replyOf('{"gone":true}') : ASK3),
+  })
+  await ready($, w)
+  expect(await permReq($)).toEqual({ decision: { behavior: 'allow' } })
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+  expect(gets(w)[0]!.path).toBe(SOCK4)
+  const to = (path: string) => posts(w).filter(s => s.path === path && s.body.state?.ask?.kind === 'permission').map(s => s.body.state.ask)
+  expect(to(SOCK).length).toBeGreaterThan(0)
+  for (const a of to(SOCK)) expect(a).toEqual(BARE)
+  expect(to(SOCK4).some(a => a.text === CMD && a.cwd === '/work/proj/sub' && typeof a.id === 'string')).toBe(true)
+})
+
+for (const [name, reply] of [
+  ['gone', replyOf('{"gone":true}')],
+  ['a non-200', replyOf('{"allow":true}', 503)],
+  ['a reply that does not parse', replyOf('nope')],
+  ['an allow that is not a boolean', replyOf('{"allow":1}')],
+  ['an allow with another key', replyOf('{"allow":true,"x":1}')],
+  ['a pick (a question\'s answer)', pickReply([[0]])],
+  ['a {} that came back at once', replyOf('{}')],
+] as [string, unknown][]) {
+  test(`permit: ${name} ends the wait with what the hooks beneath returned, and the text and id leave the ask together`, async ($, on) => {
+    const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? reply : ASK4) })
+    await ready($, w)
+    expect(await permReq($)).toEqual({})
+    expect(gets(w).length).toBe(1)
+    await w.clock.settle()
+    expect(permissionAsks(w).pop()).toEqual(BARE)
+    await w.clock.advance(10_000)
+    await w.clock.settle()
+    expect(permissionAsks(w).pop()).toEqual(BARE)
+    expect(gets(w).length).toBe(1)
+  })
+}
+
+test('permit: a refused fetch ends the wait and never allows', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? Promise.reject(new Error('connect ECONNREFUSED')) : ASK4) })
+  await ready($, w)
+  expect(await permReq($)).toEqual({})
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+  expect(permissionAsks(w).pop()).toEqual(BARE)
+})
+
+test('permit: an allow for a question is not an answer to it, and a question is still answered by its pick at level 4', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+  await ready($, w)
+  expect(await twoPerm($)).toEqual({})
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+})
+test('permit: a question is answered by its pick by an app at level 4', async ($, on) => {
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? pickReply([[0], [1]]) : ASK4) })
+  await ready($, w)
+  const r: any = await twoPerm($)
+  expect(r.decision.updatedInput.answers).toEqual({ 'Which letter?': 'A', 'Which colours?': 'Green' })
+  await w.clock.settle()
+})
+
+const SAME = { tool_name: 'Bash', tool_input: { command: CMD } }
+for (const [name, stopIt] of [
+  ['its tool having run: a Yes at the terminal (PostToolUse of the same tool and input)', ($: any) => tool($, SAME)],
+  ['its tool having failed (PostToolUseFailure of the same tool and input)', ($: any) => toolFail($, SAME)],
+  ['the turn ending (a No or an Escape at the terminal)', ($: any) => turn($)],
+  ['the session ending', ($: any) => $.session.end({ reason: 'exit', sessionId: 'sess-1' })],
+  ['the session clearing', ($: any) => $.session.end({ reason: 'clear', sessionId: 'sess-1' })],
+  ['a new request of the main thread that is not answerable', ($: any) => perm($, { tool_name: 'Read', tool_input: { file_path: '/x' } })],
+  ['a new question of the main thread', ($: any) => twoPerm($)],
+] as [string, ($: any) => Promise<unknown>][]) {
+  test(`permit: ${name} ends the wait, and an allow that arrives after it is not used`, async ($, on) => {
+    const h = holder()
+    const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+    await ready($, w)
+    const p = permReq($)
+    await w.clock.settle()
+    expect(gets(w).length).toBe(1)
+    const second = stopIt($)
+    await w.clock.settle()
+    h.release(ALLOW)
+    expect(await p).toEqual({})
+    h.release(replyOf('{"gone":true}'))
+    await second
+    await w.clock.settle()
+  })
+}
+
+test('permit: a new permit of the main thread ends the wait for the first; a late allow answers only the second', async ($, on) => {
+  const h = holder()
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+  await ready($, w)
+  const first = permReq($)
+  await w.clock.settle()
+  const second = permReq($, { tool_input: { command: 'rm -rf build' } })
+  await w.clock.settle()
+  expect(gets(w).length).toBe(2)
+  expect(gets(w)[0]!.init.url).not.toBe(gets(w)[1]!.init.url)
+  h.release(ALLOW)
+  expect(await first).toEqual({})
+  expect(await second).toEqual({ decision: { behavior: 'allow' } })
+  await w.clock.settle()
+})
+
+test('permit: a PostToolUse of another input, of another tool or of a subagent does not end the wait', async ($, on) => {
+  const h = holder()
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+  await ready($, w)
+  const p = permReq($)
+  await w.clock.settle()
+  await tool($, { tool_name: 'Bash', tool_input: { command: `${CMD} ` } })
+  await tool($, { tool_name: 'Bash', tool_input: { command: CMD, timeout: 1 } })
+  await tool($, { tool_name: 'Write', tool_input: { command: CMD } })
+  await tool($, { tool_name: 'AskUserQuestion', tool_input: TWO })
+  await toolFail($, { tool_name: 'Bash', tool_input: {} })
+  await tool($, { ...SAME, agent_id: 'a1' })
+  await turn($, { agentId: 'a1' })
+  await w.clock.settle()
+  h.release(DENY)
+  expect(await p).toEqual({ decision: { behavior: 'deny', message: PERMIT_DENY_MESSAGE } })
+  await w.clock.settle()
+})
+
+for (const [name, extra] of [
+  ['a subagent\'s request', { agent_id: 'a1' }],
+  ['a tool off the list (Read)', { tool_name: 'Read', tool_input: { file_path: '/x' } }],
+  ['a tool off the list (NotebookEdit)', { tool_name: 'NotebookEdit', tool_input: { notebook_path: '/x.ipynb', new_source: 'b' } }],
+  ['ExitPlanMode', { tool_name: 'ExitPlanMode', tool_input: { plan: 'do it' } }],
+  ['EnterPlanMode', { tool_name: 'EnterPlanMode', tool_input: {} }],
+  ['an empty input', { tool_input: {} }],
+  ['an input that is not an object', { tool_input: 'ls' }],
+  ['a text over 2,000 units', { tool_input: { command: 'a'.repeat(2001) } }],
+  ['a text with a right-to-left override', { tool_input: { command: 'echo ‮' } }],
+  ['a text with a control character', { tool_input: { command: 'echo \u001b[31m' } }],
+  ['a text with a no-break space', { tool_input: { command: 'rm -rf a\u00a0b' } }],
+  ['a folder with a narrow no-break space', { cwd: '/work/Screenshot at 4.19.03\u202fAM' }],
+  ['a text with a Hangul filler', { tool_input: { command: 'rm -rf old\u3164build' } }],
+  ['a folder with a Braille pattern blank', { cwd: '/work/web\u2800site' }],
+  ['a text with an object replacement character', { tool_input: { command: 'rm -rf old\ufffcbuild' } }],
+  ['a folder with a variation selector', { cwd: '/work/web\ufe0fsite' }],
+  ['a text with an emoji that carries a variation selector', { tool_input: { command: 'git commit -m "\u26a0\ufe0f fix"' } }],
+  ['no folder', { cwd: undefined }],
+  ['a folder over 300 units', { cwd: '/'.repeat(301) }],
+] as [string, object][])
+  test(`permit: ${name} is not answerable: no text, no id, no wait`, async ($, on) => {
+    const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+    await ready($, w)
+    expect(await permReq($, extra)).toEqual({})
+    await w.clock.settle()
+    await w.clock.advance(10_000)
+    await w.clock.settle()
+    expect(gets(w).length).toBe(0)
+    noPermitSent(w)
+    // the request is still sent, by its tool's name
+    const sent = posts(w).some(s => s.body.state?.ask?.kind === 'permission' || Object.values(s.body.state?.agent_asks ?? {}).some((a: any) => a.kind === 'permission'))
+    expect(sent).toBe(true)
+  })
+
+for (const entry of ['claude-desktop', 'sdk-cli'])
+  test(`permit: not answerable on a session whose entry point is ${entry}`, async ($, on) => {
+    const w = wire(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: entry }, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+    await ready($, w)
+    expect(await permReq($)).toEqual({})
+    await w.clock.settle()
+    expect(gets(w).length).toBe(0)
+    noPermitSent(w)
+  })
+
+for (const [version, answerable] of [['2.1.336', false], ['2.1.337', true]] as [string, boolean][])
+  test(`permit: on Claude Code ${version} a request is ${answerable ? 'answerable' : 'not answerable: no text, no id, no wait'}`, async ($, on) => {
+    const w = wire(on, { home: CLI, version, fetch: e => (isGet(e) ? ALLOW : ASK4) })
+    await ready($, w)
+    expect(await permReq($)).toEqual(answerable ? { decision: { behavior: 'allow' } } : {})
+    await w.clock.settle()
+    expect(gets(w).length).toBe(answerable ? 1 : 0)
+    if (!answerable) noPermitSent(w)
+  })
+
+test('permit: a decision of the hooks beneath stands: no wait, and the text and id leave the ask', async ($, on) => {
+  const beneath = { decision: { behavior: 'deny', message: 'a guard said no' } }
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : ASK4), permission: () => beneath })
+  await ready($, w)
+  expect(await permReq($)).toEqual(beneath)
+  await w.clock.settle()
+  expect(gets(w).length).toBe(0)
+  expect(permissionAsks(w).pop()).toEqual(BARE)
+})
+
+test('permit: an app that first says asks 4 while the request waits on the hooks beneath gets it again at once, whole', async ($, on) => {
+  const beneath = holder()
+  let said: unknown = ASK3
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? ALLOW : said), permission: () => beneath.hook() })
+  await ready($, w)
+  said = ASK4
+  const p = permReq($)
+  await w.clock.settle()
+  const sent = permissionAsks(w)
+  expect(sent.length).toBeGreaterThan(1)
+  expect(sent[0]).toEqual(BARE)
+  expect(sent[sent.length - 1]).toMatchObject({ text: CMD, cwd: '/work/proj/sub' })
+  expect(gets(w).length).toBe(0)
+  beneath.release({})
+  expect(await p).toEqual({ decision: { behavior: 'allow' } })
+  expect(gets(w).length).toBe(1)
+  await w.clock.settle()
+})
+
+test('permit: an app that stops saying asks 4 while the wait goes on is no longer asked', async ($, on) => {
+  const h = holder()
+  let said: unknown = ASK4
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : said) })
+  await ready($, w)
+  const p = permReq($)
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+  // the switch goes off in the app: its next reply says asks 3, and the update after that carries the tool's name only
+  said = ASK3
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  // the mod learns of it one send late: the heartbeat that got the reply still carried the permit
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  expect(permissionAsks(w).pop()).toEqual(BARE)
+  // the app answers the held GET gone, as it does for an id withdrawn; a late allow would not be used either
+  h.release(replyOf('{"gone":true}'))
+  expect(await p).toEqual({})
+  await w.clock.settle()
+  expect(gets(w).length).toBe(1)
+})
+
+// ================================================================ the step and the prompt's progress
+// The step rule and the name, file-name and first-program rules. The pure
+// functions by plain calls; the hooks through the kit, with an app that says {"steps":1}. A session.append row is raised by
+// `$.session.append`, a time between two rows by `tick` (the mocked clock, then a send, which tells the hook the clock).
+
+const STEPS_REPLY = { value: { status: 200, ok: true, text: '{"steps":1}' } }
+
+// ---------------------------------------------------------------- pure: stepLabel (the name, file-name and first-program rules)
+
+// Fourteen lines with the word the first-program rule gives (null: no word)
+const RULE_W_LINES: [string, string | null][] = [
+  ['cd "/x/some folder/other stuff" && ls', null],
+  ["PASS='correct horse battery' ./deploy", null],
+  ["PGPASSWORD='my secret pass' psql -h db", null],
+  ['AUTH="Bearer s3cr3t-tok3n x" curl -H "$AUTH" https://x', null],
+  ['X=$(cat keyfile | head -1) prog', null],
+  ['TOKEN=abc123 curl https://x', 'curl'],
+  ['sudo -u alice prog', null],
+  ['command -v xcodebuild', null],
+  ['env -i PATH=/bin prog', null],
+  ['nice -n 10 prog', null],
+  ['cd /tmp/x && xcodebuild -project a.xcodeproj', 'xcodebuild'],
+  ['set -o pipefail; scripts/test.sh /tmp/s', 'test.sh'],
+  ['cd my dir && ls', null],
+  ['./scripts/deploy.sh --fast', 'deploy.sh'],
+]
+RULE_W_LINES.forEach(([line, want], i) => {
+  test(`stepLabel: first-program rule, line ${i + 1} gives ${want === null ? 'no word' : want}`, () => {
+    expect(stepLabel('Bash', { command: line })).toEqual({ tool: 'Bash', detail: want ?? '' })
+  })
+})
+
+test('stepLabel: first-program rule, the words a command may start with, and what ends the rule at once', () => {
+  const w = (command: string) => stepLabel('Bash', { command }).detail
+  expect(w('ls -la')).toBe('ls')
+  expect(w('/usr/bin/git status')).toBe('git')
+  expect(w('npm test;')).toBe('npm')
+  expect(w('cd /a/b; make')).toBe('make')
+  expect(w('time nohup caffeinate make')).toBe('make')
+  // eight skips are allowed; the ninth word is taken as the program, and an assignment is no program
+  expect(w('A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 prog')).toBe('prog')
+  expect(w('A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 prog')).toBe('')
+  // a heredoc: only the first line, and its first word
+  expect(w("python3 - <<'EOF'\nimport os\nEOF")).toBe('python3')
+  expect(w('\nrm -rf x')).toBe('')
+  // a quoted program, a backquote, a backslash, a substitution, a brace: no word
+  for (const bad of ['"rm" -rf x', "'ls' x", '`ls` x', 'l\\s x', '$(echo ls) x', '${SHELL} x', '(cd x; ls)', '{ ls; }'])
+    expect([bad, w(bad)]).toEqual([bad, ''])
+  // a keyword, an option, a word of the wrong class or over 32 units
+  for (const bad of ['for x in y', 'if true', 'export A=1', '-x', 'ls‮ x', `${'a'.repeat(33)} x`, '', '   '])
+    expect([bad, w(bad)]).toEqual([bad, ''])
+  expect(w(`${'a'.repeat(32)} x`)).toBe('a'.repeat(32))
+  // only 512 units of the first line are read
+  expect(w(`${' '.repeat(600)}ls`)).toBe('')
+  // a secret in an assignment never reaches the label, quoted or not
+  expect(JSON.stringify(stepLabel('Bash', { command: "TOKEN=abc123secret curl -H 'x' https://x" }))).toBe('{"tool":"Bash","detail":"curl"}')
+  expect(JSON.stringify(stepLabel('Bash', { command: "TOKEN='abc 123secret' curl" }))).not.toContain('secret')
+})
+
+test('stepLabel: the first-program rule gives no word once a word it examines or skips holds a unit outside U+0021 to U+007E', () => {
+  const w = (command: string) => stepLabel('Bash', { command }).detail
+  // a no-break space is no split: the shell would not split there either, so no guess at what the word is
+  expect(w('ls\u00A0-la')).toBe('')
+  expect(w('A=1\u00A0-x prog')).toBe('')
+  expect(w('cat\u00A0/home/u/notes.txt')).toBe('')
+  expect(w('cd /a\u00A0b && prog')).toBe('')
+  // any other non-ASCII space, a control character and DEL, in a word examined or skipped
+  for (const code of [0x2003, 0x3000, 0x2028, 0x85, 0x1c, 0x1f, 0x7f, 0x00, 0xfeff]) {
+    const bad = String.fromCharCode(code)
+    for (const line of [`ls${bad}-la`, `A=1${bad}x prog`, `cd /a${bad}b && prog`, `set -e${bad}x; prog`, `sudo${bad}x prog`, `${bad}prog`])
+      expect([line, w(line)]).toEqual([line, ''])
+  }
+  // the terminator of a "set ..." is examined too
+  expect(w('set -e a\u00A0; prog')).toBe('')
+  // a word beyond the program is not examined, so a no-break space there changes nothing
+  expect(w('ls -la\u00A0x')).toBe('ls')
+  // the same lines with an ASCII space still give their word
+  expect(w('ls -la')).toBe('ls')
+  expect(w('A=1 -x prog')).toBe('')
+  expect(w('cd /a/b && prog')).toBe('prog')
+})
+
+test('stepLabel: the first-program rule takes no word from a word that holds an operator or an address', () => {
+  const w = (command: string) => stepLabel('Bash', { command }).detail
+  for (const bad of ['cat</home/u/notes.txt', 'prog>/dev/null', 'a|/usr/local/bin/other', 'true&&/x/y/deploy-client.sh', 'https://host.example/a/tok123'])
+    expect([bad, w(bad)]).toEqual([bad, ''])
+  expect(w('./scripts/build.sh')).toBe('build.sh')
+  expect(w('~/bin/tool')).toBe('tool')
+  expect(w('/usr/local/bin/xcodebuild')).toBe('xcodebuild')
+  expect(w('echo hi>/tmp/secret-name.txt')).toBe('echo')
+  // a closing ";" is dropped before the word is examined
+  expect(w('ls;')).toBe('ls')
+})
+
+test('stepLabel: first-program rule, the 512-unit cut through a surrogate pair leaves a lone half, which gives no word', () => {
+  const w = (command: string) => stepLabel('Bash', { command }).detail
+  // 511 units, then a pair whose first half is unit 512: the cut leaves that half alone as the end of the program word
+  expect(w(`${'a'.repeat(511)}\u{1F600} x`)).toBe('')
+  // a pair whose first half is unit 512 inside a skipped assignment: no word either
+  expect(w(`A=${'b'.repeat(509)}\u{1F600} prog`)).toBe('')
+  // a pair wholly inside the 512 units, beyond the program word, changes nothing
+  expect(w(`ls ${'\u{1F600}'.repeat(10)}`)).toBe('ls')
+})
+
+test('stepLabel: a file tool gives the name without its folder (the file-name rule), cut to 40 units, a refused character leaves it out', () => {
+  expect(stepLabel('Read', { file_path: '/Users/x/secret dir/notes.md' })).toEqual({ tool: 'Read', detail: 'notes.md' })
+  expect(stepLabel('Edit', { file_path: 'a.ts' })).toEqual({ tool: 'Edit', detail: 'a.ts' })
+  expect(stepLabel('Write', { file_path: '/p/' })).toEqual({ tool: 'Write', detail: '' })
+  expect(stepLabel('NotebookEdit', { notebook_path: '/p/n.ipynb', file_path: '/p/other' })).toEqual({ tool: 'NotebookEdit', detail: 'n.ipynb' })
+  expect(stepLabel('Read', { notebook_path: '/p/n.ipynb' })).toEqual({ tool: 'Read', detail: '' })
+  expect(stepLabel('Read', { file_path: `/p/${'f'.repeat(41)}` }).detail).toBe('f'.repeat(40))
+  // the 40th and 41st units are one pair: the cut leaves a lone half, which the class turns away
+  expect(stepLabel('Read', { file_path: `/p/${'f'.repeat(39)}\u{1F600}x` }).detail).toBe('')
+  expect(stepLabel('Read', { file_path: `/p/${'f'.repeat(38)}\u{1F600}x` }).detail).toBe(`${'f'.repeat(38)}\u{1F600}`)
+  for (const bad of ['a‮b', 'a\nb', 'a\tb', 'a​b', 'a b', 'a\u0000b']) expect([bad, stepLabel('Read', { file_path: `/p/${bad}` }).detail]).toEqual([bad, ''])
+  // the folder may hold what the name may not, it is never looked at
+  expect(stepLabel('Read', { file_path: '/p‮/ok.txt' }).detail).toBe('ok.txt')
+})
+
+test('stepLabel: Agent, Skill, an MCP tool and any other tool (the name rule)', () => {
+  expect(stepLabel('Agent', { subagent_type: 'builder', prompt: 'do the secret thing' })).toEqual({ tool: 'Agent', detail: 'builder' })
+  expect(stepLabel('Agent', { subagent_type: 'has space' })).toEqual({ tool: 'Agent', detail: '' })
+  expect(stepLabel('Agent', { subagent_type: 'x'.repeat(33) })).toEqual({ tool: 'Agent', detail: '' })
+  expect(stepLabel('Skill', { skill: 'dataviz', args: 'secret' })).toEqual({ tool: 'Skill', detail: 'dataviz' })
+  expect(stepLabel('mcp__claude-in-chrome__list_connected_browsers', {})).toEqual({ tool: 'list_connected_browsers', detail: 'claude-in-chrome' })
+  expect(stepLabel('mcp__srv__a__b', {})).toEqual({ tool: 'a__b', detail: 'srv' })
+  expect(stepLabel('mcp__bad server__t', {})).toEqual({ tool: 't', detail: '' })
+  expect(stepLabel('mcp__srv__bad tool', {})).toEqual({ tool: 'tool', detail: 'srv' })
+  expect(stepLabel('WebFetch', { url: 'https://secret.example/x', prompt: 'secret' })).toEqual({ tool: 'WebFetch', detail: '' })
+  expect(stepLabel('Grep', { pattern: 'secret' })).toEqual({ tool: 'Grep', detail: '' })
+  // a tool whose own name is not a name reads "tool"
+  for (const bad of ['', 'has space', 'x'.repeat(33), 'a\nb', 'é']) expect([bad, stepLabel(bad, {})]).toEqual([bad, { tool: 'tool', detail: '' }])
+})
+
+test('stepLabel: fields of the wrong type, and a 5,000-unit description, give a label and no word', () => {
+  expect(stepLabel(7, {})).toEqual({ tool: 'tool', detail: '' })
+  expect(stepLabel(undefined, undefined)).toEqual({ tool: 'tool', detail: '' })
+  expect(stepLabel('Bash', undefined)).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Bash', null)).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Bash', 'ls')).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Bash', ['ls'])).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Bash', { command: 7 })).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Bash', { command: ['ls'] })).toEqual({ tool: 'Bash', detail: '' })
+  expect(stepLabel('Read', { file_path: 7 })).toEqual({ tool: 'Read', detail: '' })
+  expect(stepLabel('Agent', { subagent_type: {} })).toEqual({ tool: 'Agent', detail: '' })
+  expect(stepLabel('Skill', { skill: ['x'] })).toEqual({ tool: 'Skill', detail: '' })
+  // a description is never read: the label is the program's name alone
+  expect(stepLabel('Bash', { command: 'make', description: 'x'.repeat(5000) })).toEqual({ tool: 'Bash', detail: 'make' })
+  expect(stepLabel('Bash', { description: 'x'.repeat(5000) })).toEqual({ tool: 'Bash', detail: '' })
+})
+
+// ---------------------------------------------------------------- pure: percentOf
+
+test('percentOf: a line that leads with a whole percentage and holds a count, after Markdown marks', () => {
+  expect(percentOf('40% - 2/5')).toBe(40)
+  expect(percentOf('**40%** — step 2 of 5')).toBe(40)
+  expect(percentOf('- 40 % (3/7 steps)')).toBe(40)
+  expect(percentOf('> * # 55% - 11/20')).toBe(55)
+  expect(percentOf('`10% - 1/8 steps`')).toBe(10)
+  expect(percentOf('1,200 of 2,000')).toBe(null)
+  expect(percentOf('Some words\n60% - 3 of 5\nmore words')).toBe(60)
+})
+
+test('percentOf: the count is needed, 0 and 100 are read, 101 and "90% sure" are turned away', () => {
+  expect(percentOf('40%')).toBe(null)
+  expect(percentOf('90% sure')).toBe(null)
+  expect(percentOf('90% sure it is 3/5 or so')).toBe(90)
+  expect(percentOf('0% - 0/5')).toBe(0)
+  expect(percentOf('100% - 5/5')).toBe(100)
+  expect(percentOf('101% - 5/5')).toBe(null)
+  expect(percentOf('1000% - 5/5')).toBe(null)
+  expect(percentOf('the plan is 40% - 2/5')).toBe(null)
+  expect(percentOf('')).toBe(null)
+})
+
+test('percentOf: the last such line wins, and only 200 lines of at most 16,000 units are looked at', () => {
+  expect(percentOf('20% - 1/5\n40% - 2/5\nthen 80% - 4/5')).toBe(40)
+  expect(percentOf('20% - 1/5\nnot a line\n60% - 3/5\n70%')).toBe(60)
+  const filler = (n: number) => Array.from({ length: n }, () => 'x').join('\n')
+  // the 200th line is read, the 201st is not
+  expect(percentOf(`${filler(199)}\n30% - 3/10`)).toBe(30)
+  expect(percentOf(`${filler(200)}\n30% - 3/10`)).toBe(null)
+  expect(percentOf(`10% - 1/10\n${filler(199)}\n30% - 3/10`)).toBe(10)
+  // units: a line that starts past the 16,000th is not read
+  expect(percentOf(`${'y'.repeat(15_990)}\n30% - 3/10`)).toBe(30)
+  expect(percentOf(`${'y'.repeat(16_000)}\n30% - 3/10`)).toBe(null)
+})
+
+// ---------------------------------------------------------------- pure: stepOf
+
+type Calls = Map<string, Call>
+const mkCalls = (...list: [id: string, loop: string, tool: string, detail: string, atS: number][]): Calls =>
+  new Map(list.map(([id, loop, tool, detail, atS], n) => [id, { loop, tool, detail, at: atS * 1000, n }]))
+const mkAgents = (...list: [id: string, type: string, atS: number][]) => new Map(list.map(([id, type, atS]) => [id, { type, at: atS * 1000 }]))
+const mkSnap = (main: string | null, agents: Record<string, string> = {}): ReturnType<typeof emptySnap> => ({ ...emptySnap(), main, agents })
+
+test('stepOf 1 and 4: main waits at a question or a permission: none; nothing open and nothing busy: none', () => {
+  const calls = mkCalls(['c1', '', 'Bash', 'make', 100])
+  expect(stepOf(calls, mkAgents(), mkSnap('waiting 100'), 0, true, true)).toBe(null)
+  expect(stepOf(calls, mkAgents(['a1', 'builder', 90]), mkSnap('waiting 100', { a1: 'busy 90' }), 0, true, true)).toBe(null)
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('idle 100'), 0, true, true)).toBe(null)
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap(null), 0, true, true)).toBe(null)
+  // a call is open but main is idle and no agent is busy: none
+  expect(stepOf(calls, mkAgents(), mkSnap('idle 100'), 0, true, true)).toBe(null)
+})
+
+test('stepOf 2a: main busy with a call open: the call open longest, more the other main calls; an agent\'s call does not count', () => {
+  const calls = mkCalls(['c1', '', 'Bash', 'make', 100], ['c2', '', 'Read', 'a.ts', 90], ['c3', '', 'Bash', '', 95], ['c4', 'a1', 'Bash', 'ls', 50])
+  const s = stepOf(calls, mkAgents(['a1', 'builder', 40]), mkSnap('busy 80', { a1: 'busy 40' }), 0, true, true)
+  expect(s).toEqual({ k: 'tool', tool: 'Read', detail: 'a.ts', more: 2, at: 90 })
+  // no word: the key is left out
+  expect(stepOf(mkCalls(['c', '', 'Bash', '', 100]), mkAgents(), mkSnap('busy 80'), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', more: 0, at: 100 })
+  // an Agent call beside another call: the other call is the step
+  expect(stepOf(mkCalls(['c1', '', 'Agent', 'builder', 90], ['c2', '', 'Bash', 'make', 100]), mkAgents(), mkSnap('busy 80'), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'make', more: 1, at: 100 })
+  // a tie in time goes to the call opened first
+  expect(stepOf(mkCalls(['c1', '', 'Read', 'x', 100], ['c2', '', 'Bash', 'y', 100]), mkAgents(), mkSnap('busy 80'), 0, true, true)).toMatchObject({ tool: 'Read' })
+})
+
+test('stepOf 2b: main busy with an Agent call open waits for its agent: as 3, else the type from that call', () => {
+  const agentCall = mkCalls(['w', '', 'Agent', 'builder', 100])
+  expect(stepOf(agentCall, mkAgents(), mkSnap('busy 100'), 0, true, true)).toEqual({ k: 'agent', agent: 'builder', more: 0, at: 100 })
+  expect(stepOf(mkCalls(['w', '', 'Agent', '', 100]), mkAgents(), mkSnap('busy 100'), 0, true, true)).toEqual({ k: 'agent', agent: 'agent', more: 0, at: 100 })
+  // with the agent started and a call open in it: as 3a
+  const both = mkCalls(['w', '', 'Agent', 'builder', 100], ['x', 'a1', 'Bash', 'make', 104])
+  expect(stepOf(both, mkAgents(['a1', 'builder', 101]), mkSnap('busy 100', { a1: 'busy 101' }), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'make', agent: 'builder', more: 0, at: 104 })
+  // with the agent started and no call open: as 3b
+  expect(stepOf(agentCall, mkAgents(['a1', 'builder', 101]), mkSnap('busy 100', { a1: 'busy 101' }), 0, true, true)).toEqual({ k: 'agent', agent: 'builder', more: 0, at: 101 })
+})
+
+test('stepOf 2c and 2d: in a session with no composer row an agent\'s call comes before thinking; after one, thinking', () => {
+  const calls = mkCalls(['x', 'a1', 'Bash', 'sleep', 110])
+  const agents = mkAgents(['a1', 'general-purpose', 105])
+  const snap = mkSnap('busy 100', { a1: 'busy 105' })
+  const viaCall = { k: 'tool', tool: 'Bash', detail: 'sleep', agent: 'general-purpose', more: 0, at: 110 }
+  expect(stepOf(calls, agents, snap, 100_000, true, false)).toEqual(viaCall)
+  // known or not, the agent's call is the step before a composer row has been seen
+  expect(stepOf(calls, agents, snap, 100_000, false, false)).toEqual(viaCall)
+  expect(stepOf(calls, agents, snap, 100_000, true, true)).toEqual({ k: 'model', more: 0, at: 100 })
+  // no agent's call open: thinking in both, from the later of mainFree and the time main turned busy
+  expect(stepOf(mkCalls(), agents, snap, 120_000, true, false)).toEqual({ k: 'model', more: 0, at: 120 })
+  expect(stepOf(mkCalls(), agents, snap, 90_000, true, false)).toEqual({ k: 'model', more: 0, at: 100 })
+  expect(stepOf(mkCalls(), agents, snap, 120_000, true, true)).toEqual({ k: 'model', more: 0, at: 120 })
+  // an agent whose own word is waiting: no step, though main is busy
+  expect(stepOf(calls, agents, mkSnap('busy 100', { a1: 'waiting 111' }), 100_000, true, false)).toBe(null)
+})
+
+test('stepOf 2d: thinking only when known; its time is the later of mainFree and the time main\'s word turned busy', () => {
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('busy 100'), 0, false, true)).toBe(null)
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('busy 100'), 0, true, true)).toEqual({ k: 'model', more: 0, at: 100 })
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('busy 100'), 250_000, true, true)).toEqual({ k: 'model', more: 0, at: 250 })
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('busy 300'), 250_000, true, true)).toEqual({ k: 'model', more: 0, at: 300 })
+  // a turn a delivery starts does not show the earlier turn's time
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('busy 500'), 120_000, true, true)).toEqual({ k: 'model', more: 0, at: 500 })
+})
+
+test('stepOf 3a: main idle, agents at work: the call open longest, with its agent\'s type, more the other such calls', () => {
+  const agents = mkAgents(['b', 'builder', 100], ['s', 'scout', 200])
+  const snap = mkSnap('idle 90', { b: 'busy 100', s: 'busy 200' })
+  // a builder's call open four minutes beside a scout's opened a second ago: the builder's, with one more
+  const calls = mkCalls(['c1', 'b', 'Bash', 'xcodebuild', 100], ['c2', 's', 'Grep', '', 339])
+  expect(stepOf(calls, agents, snap, 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'xcodebuild', agent: 'builder', more: 1, at: 100 })
+  // three busy agents with one call open give no more
+  const three = mkAgents(['a', 'x', 1], ['b', 'y', 2], ['c', 'z', 3])
+  expect(stepOf(mkCalls(['c1', 'b', 'Read', 'f.ts', 50]), three, mkSnap('idle 9', { a: 'busy 1', b: 'busy 2', c: 'busy 3' }), 0, true, true)).toEqual({ k: 'tool', tool: 'Read', detail: 'f.ts', agent: 'y', more: 0, at: 50 })
+  // an agent whose type is unknown reads "agent"
+  expect(stepOf(mkCalls(['c1', 'q', 'Bash', 'ls', 50]), mkAgents(), mkSnap('idle 9', { q: 'busy 1' }), 0, true, true)).toMatchObject({ agent: 'agent' })
+  // main never started (null) is not busy either
+  expect(stepOf(calls, agents, mkSnap(null, { b: 'busy 100', s: 'busy 200' }), 0, true, true)).toMatchObject({ agent: 'builder' })
+})
+
+test('stepOf 3a: no step while an agent waits at a permission, whatever the other agents do; 3b gives the busy agent that started first when none waits', () => {
+  const agents = mkAgents(['b', 'builder', 100], ['s', 'scout', 200])
+  const calls = mkCalls(['c1', 'b', 'Bash', 'xcodebuild', 100], ['c2', 's', 'Grep', '', 339])
+  // builder waits: no step, though scout has a call open
+  expect(stepOf(calls, agents, mkSnap('idle 90', { b: 'waiting 300', s: 'busy 200' }), 0, true, true)).toBe(null)
+  // both wait: nothing is shown
+  expect(stepOf(calls, agents, mkSnap('idle 90', { b: 'waiting 300', s: 'waiting 301' }), 0, true, true)).toBe(null)
+  // no call open: the type of the busy agent that started first, more the other busy agents
+  expect(stepOf(mkCalls(), agents, mkSnap('idle 90', { b: 'busy 100', s: 'busy 200' }), 0, true, true)).toEqual({ k: 'agent', agent: 'builder', more: 1, at: 100 })
+  // one waits, one busy with no call open: no step
+  expect(stepOf(mkCalls(), agents, mkSnap('idle 90', { b: 'waiting 100', s: 'busy 200' }), 0, true, true)).toBe(null)
+  // an agent the table does not know: its type reads "agent", its time is its word's
+  expect(stepOf(mkCalls(), mkAgents(), mkSnap('idle 90', { q: 'busy 777' }), 0, true, true)).toEqual({ k: 'agent', agent: 'agent', more: 0, at: 777 })
+})
+
+test('stepOf 2b: main busy with an Agent call open shows no step while an agent it started waits at a permission or a question', () => {
+  const calls = mkCalls(['w', '', 'Agent', 'builder', 100], ['c1', 'b', 'Bash', 'xcodebuild', 104])
+  const agents = mkAgents(['b', 'builder', 101])
+  // the agent waits: no step, not the type from the main Agent call
+  expect(stepOf(calls, agents, mkSnap('busy 90', { b: 'waiting 300' }), 0, true, true)).toBe(null)
+  // control: no agent in the snapshot yet, the type from the main Agent call
+  expect(stepOf(calls, agents, mkSnap('busy 90', {}), 0, true, true)).toEqual({ k: 'agent', agent: 'builder', more: 0, at: 100 })
+  // control: the agent busy with its call open, that call
+  expect(stepOf(calls, agents, mkSnap('busy 90', { b: 'busy 101' }), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'xcodebuild', agent: 'builder', more: 0, at: 104 })
+})
+
+test('stepOf: no step while any agent waits, whatever else works', () => {
+  const agents = mkAgents(['b', 'builder', 101], ['s', 'scout', 102])
+  const own = mkCalls(['m', '', 'Bash', 'make', 100])
+  const sCall = mkCalls(['c', 's', 'Grep', '', 110])
+  // main busy with its own call open, one agent waits
+  expect(stepOf(own, agents, mkSnap('busy 90', { b: 'waiting 300' }), 0, true, true)).toBe(null)
+  // main busy, no call open (thinking), one agent waits
+  expect(stepOf(mkCalls(), agents, mkSnap('busy 90', { b: 'waiting 300' }), 0, true, true)).toBe(null)
+  // main idle, one agent waits, a second is busy with a call open
+  expect(stepOf(sCall, agents, mkSnap('idle 90', { b: 'waiting 300', s: 'busy 102' }), 0, true, true)).toBe(null)
+  // main idle, one agent waits, a second is busy with no call open
+  expect(stepOf(mkCalls(), agents, mkSnap('idle 90', { b: 'waiting 300', s: 'busy 102' }), 0, true, true)).toBe(null)
+  // main busy, no composer row seen, one agent waits, a second is busy with a call open
+  expect(stepOf(sCall, agents, mkSnap('busy 90', { b: 'waiting 300', s: 'busy 102' }), 0, true, false)).toBe(null)
+  // control: the first case with the agent busy: main's own call is the step
+  expect(stepOf(own, agents, mkSnap('busy 90', { b: 'busy 101' }), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'make', more: 0, at: 100 })
+})
+
+test('stepOf 3: only the agents the message sends count: a call of an agent the snapshot does not hold, or of a busy agent over two hours old, gives no step', () => {
+  const nowS = 100_000
+  const calls = mkCalls(['c', 'gone', 'Bash', 'make', 50])
+  // main idle, no agent held: no step, and the session is at rest
+  const none = mkSnap('idle 90')
+  expect(stepOf(calls, mkAgents(), none, 0, true, true, nowS)).toBe(null)
+  expect(isAtRest(none, nowS)).toBe(true)
+  // an agent busy for over two hours is left out of the message: its call is no step, and isAtRest agrees
+  const old = mkSnap('idle 90', { a1: `busy ${nowS - AGENT_BUSY_MAX_AGE_S - 1}` })
+  const oldCalls = mkCalls(['c', 'a1', 'Bash', 'make', 50])
+  expect(Object.keys(agentsToSend(old.agents, nowS))).toEqual([])
+  expect(stepOf(oldCalls, mkAgents(['a1', 'builder', 1]), old, 0, true, true, nowS)).toBe(null)
+  expect(isAtRest(old, nowS)).toBe(true)
+  // the same agent busy for two hours exactly is still sent, so its call is the step
+  const edge = mkSnap('idle 90', { a1: `busy ${nowS - AGENT_BUSY_MAX_AGE_S}` })
+  expect(stepOf(oldCalls, mkAgents(['a1', 'builder', 1]), edge, 0, true, true, nowS)).toMatchObject({ k: 'tool', tool: 'Bash', agent: 'builder' })
+  expect(isAtRest(edge, nowS)).toBe(false)
+  // through progressOf: an agent's call left behind gives no step in the body
+  const p = emptyProgress()
+  p.calls = mkCalls(['c', 'gone', 'Bash', 'make', 50])
+  expect(progressOf(p, none, nowS)).toEqual({ step: null, prompt: null })
+  // 2c reads the same agents (that call, as 3a gives it): with main busy and no composer row, a call left behind by an agent
+  // the snapshot does not hold, or by a busy agent over two hours old, is not the step; thinking is (2d)
+  const busyNone = mkSnap('busy 95')
+  expect(stepOf(calls, mkAgents(), busyNone, 0, true, false, nowS)).toEqual({ k: 'model', more: 0, at: 95 })
+  const busyOld = mkSnap('busy 95', { a1: `busy ${nowS - AGENT_BUSY_MAX_AGE_S - 1}` })
+  expect(stepOf(oldCalls, mkAgents(['a1', 'builder', 1]), busyOld, 0, true, false, nowS)).toEqual({ k: 'model', more: 0, at: 95 })
+  // and the agent still sent gives its call by 2c
+  const busyEdge = mkSnap('busy 95', { a1: `busy ${nowS - AGENT_BUSY_MAX_AGE_S}` })
+  expect(stepOf(oldCalls, mkAgents(['a1', 'builder', 1]), busyEdge, 0, true, false, nowS)).toMatchObject({ k: 'tool', tool: 'Bash', agent: 'builder' })
+})
+
+test('stepOf: more stops at 63, and an agent id outside [A-Za-z0-9]{1,64} is looked up by its key', () => {
+  const many = mkCalls(...Array.from({ length: 70 }, (_, i): [string, string, string, string, number] => [`c${i}`, '', 'Bash', '', 100 + i]))
+  expect(stepOf(many, mkAgents(), mkSnap('busy 90'), 0, true, true)).toMatchObject({ more: 63 })
+  const odd = 'lead@team-x'
+  expect(stepOf(mkCalls(['c', odd, 'Bash', 'ls', 50]), mkAgents([odd, 'planner', 40]), mkSnap('idle 9', { [agentKey(odd)]: 'busy 40' }), 0, true, true)).toEqual({ k: 'tool', tool: 'Bash', detail: 'ls', agent: 'planner', more: 0, at: 50 })
+})
+
+// ---------------------------------------------------------------- pure: the calls' table and the prompt
+
+const nowMs = 1_800_000_000_000
+const useRow = (id: string, name: string, input: unknown, agentId?: string) => ({
+  door: 'response',
+  message: { type: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
+  origin: { kind: 'model' },
+  ...(agentId !== undefined ? { agentId } : {}),
+})
+const resultRow = (id: string, agentId?: string) => ({
+  door: 'tool-result',
+  message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x' }] },
+  origin: { kind: 'tool', tool: 'Bash' },
+  ...(agentId !== undefined ? { agentId } : {}),
+})
+const promptRow = (kind: string, door = 'prompt', agentId?: string) => ({
+  door,
+  message: { type: 'user', content: [{ type: 'text', text: 'hi' }] },
+  origin: { kind },
+  ...(agentId !== undefined ? { agentId } : {}),
+})
+
+test('calls: a call opens at its row with the label and no input, and closes by its result row', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('t1', 'Bash', { command: 'make -j8 secret-target', description: 'd' }), true, nowMs)
+  noteRow(p, useRow('t2', 'Read', { file_path: '/a/b/c.ts' }, 'ag1'), true, nowMs + 1000)
+  expect([...p.calls.entries()]).toEqual([
+    ['t1', { loop: '', tool: 'Bash', detail: 'make', at: nowMs, n: 1 }],
+    ['t2', { loop: 'ag1', tool: 'Read', detail: 'c.ts', at: nowMs + 1000, n: 2 }],
+  ])
+  expect(JSON.stringify([...p.calls])).not.toContain('secret')
+  noteRow(p, resultRow('t1'), true, nowMs + 2000)
+  expect([...p.calls.keys()]).toEqual(['t2'])
+  // the main thread's last call closed: it is free from that moment
+  expect(p.mainFree).toBe(nowMs + 2000)
+  noteRow(p, resultRow('t2', 'ag1'), true, nowMs + 3000)
+  expect(p.calls.size).toBe(0)
+  expect(p.mainFree).toBe(nowMs + 2000)
+})
+
+test('calls: closed by the PostToolUse path too, and an id the table does not hold changes nothing', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('t1', 'Bash', { command: 'ls' }), true, nowMs)
+  noteRow(p, useRow('t2', 'Bash', { command: 'ls' }), true, nowMs)
+  closeCall(p, 'zzz', nowMs + 5)
+  closeCall(p, undefined, nowMs + 5)
+  closeCall(p, 7, nowMs + 5)
+  expect(p.calls.size).toBe(2)
+  expect(p.mainFree).toBe(0)
+  closeCall(p, 't1', nowMs + 10)
+  // another main call is still open: the main thread is not free yet
+  expect([p.calls.size, p.mainFree]).toEqual([1, 0])
+  closeCall(p, 't2', nowMs + 20)
+  expect([p.calls.size, p.mainFree]).toEqual([0, nowMs + 20])
+})
+
+test('calls: the 65th call drops the oldest; several tool_use blocks of one row all open; a block with no id opens none', () => {
+  const p = emptyProgress()
+  for (let i = 0; i < STEP_CALLS_MAX; i++) noteRow(p, useRow(`t${i}`, 'Bash', { command: 'ls' }), true, nowMs + i)
+  expect(p.calls.size).toBe(64)
+  noteRow(p, useRow('t64', 'Bash', { command: 'ls' }), true, nowMs + 64)
+  expect(p.calls.size).toBe(64)
+  expect(p.calls.has('t0')).toBe(false)
+  expect(p.calls.has('t1')).toBe(true)
+  expect(p.calls.has('t64')).toBe(true)
+  const q = emptyProgress()
+  noteRow(
+    q,
+    {
+      door: 'response',
+      message: { content: [{ type: 'text', text: 'x' }, { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: 'f' } }, { type: 'tool_use', id: 'b', name: 'Bash', input: {} }, { type: 'tool_use', name: 'Bash', input: {} }, { type: 'tool_use', id: 7, name: 'Bash' }] },
+      origin: { kind: 'model' },
+    },
+    true,
+    nowMs,
+  )
+  expect([...q.calls.keys()]).toEqual(['a', 'b'])
+})
+
+test('calls: the nets, a turn\'s end removes its loop\'s calls, a stopped agent its calls and its type, the session\'s end everything', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('m1', 'Bash', { command: 'ls' }), true, nowMs)
+  noteRow(p, useRow('a1', 'Bash', { command: 'ls' }, 'ag'), true, nowMs)
+  noteRow(p, useRow('b1', 'Bash', { command: 'ls' }, 'bg'), true, nowMs)
+  noteAgentStart(p, 'ag', 'builder', nowMs)
+  noteAgentStart(p, 'bg', 'scout', nowMs)
+  removeLoop(p, 'ag', nowMs + 10)
+  expect([...p.calls.keys()]).toEqual(['m1', 'b1'])
+  expect(p.agents.has('ag')).toBe(true)
+  expect(p.mainFree).toBe(0)
+  removeLoop(p, '', nowMs + 20)
+  expect([...p.calls.keys()]).toEqual(['b1'])
+  expect(p.mainFree).toBe(nowMs + 20)
+  noteAgentStop(p, 'bg', nowMs + 30)
+  expect([p.calls.size, [...p.agents.keys()]]).toEqual([0, ['ag']])
+  noteRow(p, useRow('m2', 'Bash', { command: 'ls' }), true, nowMs)
+  p.prompt = { at: nowMs, pct: 5, pctAt: nowMs }
+  p.composerSeen = true
+  clearAll(p)
+  expect(p).toEqual({ ...emptyProgress(), serial: p.serial })
+})
+
+test('calls: a SubagentStop for an id no table holds changes nothing', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('m1', 'Bash', { command: 'ls' }), true, nowMs)
+  noteAgentStart(p, 'known', 'builder', nowMs)
+  const before = JSON.stringify([[...p.calls], [...p.agents], p.mainFree, p.prompt])
+  noteAgentStop(p, 'never-started', nowMs + 5)
+  noteAgentStop(p, '', nowMs + 6)
+  expect(JSON.stringify([[...p.calls], [...p.agents], p.mainFree, p.prompt])).toBe(before)
+})
+
+test('prompt: composer, bridge and sdk start it at the door prompt on main; kinds that are not the user\'s prompt start none', () => {
+  for (const kind of ['composer', 'bridge', 'sdk']) {
+    const p = emptyProgress()
+    noteRow(p, promptRow(kind), false, nowMs)
+    expect([kind, p.prompt, p.mainFree]).toEqual([kind, { at: nowMs }, nowMs])
+  }
+  for (const kind of ['peer', 'task-notification', 'engine', 'model', 'hook', 'coordinator', 'plugin', 'schedule', 'tool', '', 'Composer']) {
+    const p = emptyProgress()
+    noteRow(p, promptRow(kind), true, nowMs)
+    expect([kind, p.prompt]).toEqual([kind, null])
+  }
+  // no origin at all, or an origin that is no object
+  for (const origin of [undefined, null, 'composer', 7]) {
+    const p = emptyProgress()
+    noteRow(p, { door: 'prompt', origin }, true, nowMs)
+    expect(p.prompt).toBe(null)
+  }
+})
+
+test('prompt: a row of an agent at the door prompt, and a row of kind composer at any other door, start none', () => {
+  const p = emptyProgress()
+  noteRow(p, promptRow('composer', 'prompt', 'ag1'), true, nowMs)
+  expect([p.prompt, p.composerSeen]).toEqual([null, false])
+  for (const door of ['queue', 'delivery', 'command', 'notice', 'attachment', 'response', 'tool-result']) {
+    noteRow(p, promptRow('composer', door), true, nowMs)
+    expect([door, p.prompt, p.composerSeen]).toEqual([door, null, false])
+  }
+})
+
+test('prompt: unclassified starts it while no composer row has been seen, and none after one; session.end makes it start again', () => {
+  const p = emptyProgress()
+  noteRow(p, promptRow('unclassified'), false, nowMs)
+  expect(p.prompt).toEqual({ at: nowMs })
+  expect(p.composerSeen).toBe(false)
+  noteRow(p, promptRow('composer'), false, nowMs + 1000)
+  expect([p.prompt, p.composerSeen]).toEqual([{ at: nowMs + 1000 }, true])
+  noteRow(p, promptRow('unclassified'), false, nowMs + 2000)
+  expect(p.prompt).toEqual({ at: nowMs + 1000 })
+  // /clear ends in session.end, which clears everything, the flag too
+  clearAll(p)
+  expect([p.prompt, p.composerSeen]).toEqual([null, false])
+  noteRow(p, promptRow('unclassified'), false, nowMs + 3000)
+  expect(p.prompt).toEqual({ at: nowMs + 3000 })
+})
+
+test('prompt: while no app asks, nothing of a row\'s message is read, even one that throws when read; the user\'s prompt\'s time is kept', () => {
+  const p = emptyProgress()
+  const reads: string[] = []
+  const throwing = (door: string, origin: unknown, agentId?: string) => ({
+    door,
+    origin,
+    agentId,
+    get message(): never {
+      reads.push(door)
+      throw new Error('message read')
+    },
+  })
+  noteRow(p, throwing('prompt', { kind: 'composer' }), false, nowMs)
+  noteRow(p, throwing('response', { kind: 'model' }), false, nowMs)
+  noteRow(p, throwing('tool-result', { kind: 'tool' }), false, nowMs)
+  noteRow(p, throwing('response', { kind: 'model' }, 'ag'), false, nowMs)
+  expect(reads).toEqual([])
+  expect([p.prompt, p.composerSeen, p.calls.size, p.known]).toEqual([{ at: nowMs }, true, 0, false])
+  // with an app asking the same row is read, and the throw is the hook's to catch
+  expect(() => noteRow(p, throwing('response', { kind: 'model' }), true, nowMs)).toThrow('message read')
+  expect(reads).toEqual(['response'])
+})
+
+test('prompt: when no app asks any more the calls, agents, percentage and known are emptied; the prompt\'s time, the rest and composerSeen stay', () => {
+  const p = emptyProgress()
+  noteRow(p, promptRow('composer'), true, nowMs)
+  noteRow(p, useRow('t1', 'Bash', { command: 'ls' }), true, nowMs)
+  noteRow(p, { door: 'response', message: { content: [{ type: 'text', text: '40% - 2/5' }] }, origin: { kind: 'model' } }, true, nowMs + 1000)
+  noteAgentStart(p, 'ag', 'builder', nowMs)
+  p.restSince = nowMs - 5
+  expect([p.prompt, p.known, p.calls.size, p.agents.size]).toEqual([{ at: nowMs, pct: 40, pctAt: nowMs + 1000 }, true, 1, 1])
+  clearUnasked(p)
+  expect([p.prompt, p.known, p.calls.size, p.agents.size, p.composerSeen, p.restSince]).toEqual([{ at: nowMs }, false, 0, 0, true, nowMs - 5])
+})
+
+test('prompt: the stated percentage is read from a main text block while a prompt is kept, the last one wins, an agent\'s text is not read', () => {
+  const p = emptyProgress()
+  const text = (t: string, agentId?: string) => ({ door: 'response', message: { content: [{ type: 'text', text: t }] }, origin: { kind: 'model' }, ...(agentId ? { agentId } : {}) })
+  // no prompt kept: nothing is read for it
+  noteRow(p, text('10% - 1/10'), true, nowMs)
+  expect(p.prompt).toBe(null)
+  noteRow(p, promptRow('composer'), true, nowMs)
+  noteRow(p, text('nothing to say'), true, nowMs + 1000)
+  expect(p.prompt).toEqual({ at: nowMs })
+  noteRow(p, text('20% - 1/5'), true, nowMs + 2000)
+  expect(p.prompt).toEqual({ at: nowMs, pct: 20, pctAt: nowMs + 2000 })
+  noteRow(p, text('60% - 3/5', 'ag'), true, nowMs + 3000)
+  expect(p.prompt?.pct).toBe(20)
+  noteRow(p, text('a reply with no such line'), true, nowMs + 4000)
+  expect(p.prompt).toEqual({ at: nowMs, pct: 20, pctAt: nowMs + 2000 })
+  noteRow(p, text('30% - 3/10'), true, nowMs + 5000)
+  expect(p.prompt).toEqual({ at: nowMs, pct: 30, pctAt: nowMs + 5000 })
+  // the user's next prompt starts afresh: no percentage
+  noteRow(p, promptRow('composer'), true, nowMs + 6000)
+  expect(p.prompt).toEqual({ at: nowMs + 6000 })
+})
+
+test('prompt: known turns true at the first main row at the door prompt or response after an app asked, and not at an agent\'s', () => {
+  const p = emptyProgress()
+  noteRow(p, promptRow('composer', 'prompt', 'ag'), true, nowMs)
+  noteRow(p, useRow('a', 'Bash', {}, 'ag'), true, nowMs)
+  noteRow(p, resultRow('a', 'ag'), true, nowMs)
+  expect(p.known).toBe(false)
+  noteRow(p, resultRow('zz'), true, nowMs)
+  expect(p.known).toBe(false)
+  noteRow(p, useRow('m', 'Bash', {}), true, nowMs)
+  expect(p.known).toBe(true)
+  const q = emptyProgress()
+  noteRow(q, promptRow('peer'), true, nowMs)
+  expect(q.known).toBe(true)
+  const r = emptyProgress()
+  noteRow(r, promptRow('composer'), false, nowMs)
+  expect(r.known).toBe(false)
+})
+
+test('prompt: at rest the main thread\'s calls are removed by the user\'s prompt, and only then; one typed while a turn runs removes none', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('stale', 'Bash', { command: 'ls' }), true, nowMs)
+  noteRow(p, useRow('agentcall', 'Bash', { command: 'ls' }, 'ag'), true, nowMs)
+  // not at rest at its entry: a live call stays
+  p.restAtEntry = false
+  noteRow(p, promptRow('composer'), true, nowMs + 1000)
+  expect([...p.calls.keys()]).toEqual(['stale', 'agentcall'])
+  // at rest at its entry: main's stale call goes, an agent's stays
+  p.restAtEntry = true
+  noteRow(p, promptRow('composer'), true, nowMs + 2000)
+  expect([...p.calls.keys()]).toEqual(['agentcall'])
+  // the flag is taken by that row
+  expect(p.restAtEntry).toBe(false)
+  // a row at the door queue or delivery takes none and starts none
+  noteRow(p, useRow('later', 'Bash', {}), true, nowMs + 3000)
+  p.restAtEntry = true
+  noteRow(p, promptRow('composer', 'delivery'), true, nowMs + 4000)
+  noteRow(p, promptRow('composer', 'queue'), true, nowMs + 4000)
+  expect([...p.calls.keys()]).toEqual(['agentcall', 'later'])
+  expect(p.prompt).toEqual({ at: nowMs + 2000 })
+})
+
+test('prompt: isAtRest, main idle with no agent and no background mark; a busy agent over 2 h old does not count', () => {
+  const idle = mkSnap('idle 100')
+  expect(isAtRest(idle, 200)).toBe(true)
+  expect(isAtRest(mkSnap(null), 200)).toBe(false)
+  expect(isAtRest(mkSnap('busy 100'), 200)).toBe(false)
+  expect(isAtRest(mkSnap('waiting 100'), 200)).toBe(false)
+  expect(isAtRest(mkSnap('idle 100', { a: 'busy 150' }), 200)).toBe(false)
+  expect(isAtRest(mkSnap('idle 100', { a: 'waiting 150' }), 200)).toBe(false)
+  expect(isAtRest({ ...idle, background: true }, 200)).toBe(false)
+  expect(isAtRest({ ...idle, handoff: true }, 200)).toBe(true)
+  expect(isAtRest(mkSnap('idle 100', { a: 'busy 150' }), 150 + AGENT_BUSY_MAX_AGE_S + 1)).toBe(true)
+})
+
+test('prompt: kept across a rest of 60 s or less, dropped when work starts after a longer one; the rest begins at the first rest snapshot', () => {
+  const at = (s: number) => nowMs + s * 1000
+  const p = emptyProgress()
+  p.prompt = { at: nowMs }
+  noteSnap(p, mkSnap('busy 1'), at(0))
+  expect(p.restSince).toBe(0)
+  noteSnap(p, mkSnap('idle 2'), at(1))
+  noteSnap(p, mkSnap('idle 2'), at(5))
+  expect(p.restSince).toBe(at(1))
+  noteSnap(p, mkSnap('busy 3'), at(61))
+  expect([p.prompt, p.restSince]).toEqual([{ at: nowMs }, 0])
+  noteSnap(p, mkSnap('idle 4'), at(70))
+  noteSnap(p, mkSnap('busy 5'), at(70 + 60) + 1)
+  expect(p.prompt).toBe(null)
+})
+
+test('prompt: the rest a prompt\'s hook takes at its entry is what the last snapshot noted, from memory: none noted, at rest, an agent busy, background work, main busy, at rest again', () => {
+  const s = nowMs / 1000
+  const p = emptyProgress()
+  // nothing noted yet
+  expect(restedAtLastSnap(p)).toBe(false)
+  noteSnap(p, mkSnap(`idle ${s}`), nowMs)
+  expect(restedAtLastSnap(p)).toBe(true)
+  // an agent is busy: not at rest, and at rest again once its stop removed it
+  noteSnap(p, mkSnap(`idle ${s}`, { a1: `busy ${s}` }), nowMs + 1000)
+  expect(restedAtLastSnap(p)).toBe(false)
+  noteSnap(p, mkSnap(`idle ${s}`), nowMs + 2000)
+  expect(restedAtLastSnap(p)).toBe(true)
+  // background work is marked: not at rest
+  noteSnap(p, { ...mkSnap(`idle ${s}`), background: true }, nowMs + 3000)
+  expect(restedAtLastSnap(p)).toBe(false)
+  noteSnap(p, mkSnap(`busy ${s + 4}`), nowMs + 4000)
+  expect(restedAtLastSnap(p)).toBe(false)
+  noteSnap(p, mkSnap(`idle ${s + 5}`), nowMs + 5000)
+  expect(restedAtLastSnap(p)).toBe(true)
+  // the session's end or a /clear: nothing noted again
+  clearAll(p)
+  expect(restedAtLastSnap(p)).toBe(false)
+})
+
+test('prompt: the body carries the user\'s prompt only while the session is not at rest; the percentage rides with it', () => {
+  const p = emptyProgress()
+  p.prompt = { at: nowMs, pct: 40, pctAt: nowMs + 8000 }
+  const s = (snap: ReturnType<typeof emptySnap>) => progressOf(p, snap, Math.floor(nowMs / 1000) + 10).prompt
+  expect(s(mkSnap('busy 1'))).toEqual({ at: nowMs / 1000, pct: 40, pct_at: nowMs / 1000 + 8 })
+  expect(s(mkSnap('idle 1'))).toBe(null)
+  expect(s({ ...mkSnap('idle 1'), background: true })).toEqual({ at: nowMs / 1000, pct: 40, pct_at: nowMs / 1000 + 8 })
+  expect(s(mkSnap('idle 1', { a: `busy ${Math.floor(nowMs / 1000)}` }))).toEqual({ at: nowMs / 1000, pct: 40, pct_at: nowMs / 1000 + 8 })
+  p.prompt = { at: nowMs }
+  expect(s(mkSnap('waiting 1'))).toEqual({ at: nowMs / 1000 })
+  p.prompt = null
+  expect(s(mkSnap('busy 1'))).toBe(null)
+})
+
+// ---------------------------------------------------------------- pure: the reply and the body
+
+test('parseReply: "steps" counts as an integer of 1 or more, in a reply of up to 128 bytes', () => {
+  const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":2,"steps":1}`
+  expect(longest.length).toBe(72)
+  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: false, permits: false, steps: true })
+  expect(parseReply('{"steps":1}').steps).toBe(true)
+  expect(parseReply('{"steps":2}').steps).toBe(true)
+  expect(parseReply(' { "steps" : 1.0 } ').steps).toBe(true)
+  for (const bad of ['{}', '{"steps":0}', '{"steps":-1}', '{"steps":true}', '{"steps":"1"}', '{"steps":1.5}', '{"steps":null}', '{"steps":[1]}', '{"steps":{}}', '[1]', 'not json'])
+    expect([bad, parseReply(bad).steps]).toEqual([bad, undefined])
+  expect(parseReply(undefined).steps).toBe(undefined)
+  // steps is independent of asks
+  expect(parseReply('{"steps":1}')).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false, steps: true })
+})
+
+test('parseReply: 128 bytes are read and 129 are turned away whole; the wait and answer replies keep 64', () => {
+  const pad = (n: number) => `{"steps":1,"x":"${'y'.repeat(n)}"}`
+  const at128 = pad(128 - pad(0).length)
+  const at129 = pad(129 - pad(0).length)
+  expect([at128.length, at129.length, REPLY_MAX_BYTES]).toEqual([128, 129, 128])
+  expect(parseReply(at128).steps).toBe(true)
+  expect(parseReply(at129)).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false })
+  // two-byte units count as bytes
+  expect(parseReply(`{"steps":1,"x":"${'é'.repeat(55)}"}`).steps).toBe(true)
+  expect(parseReply(`{"steps":1,"x":"${'é'.repeat(56)}"}`).steps).toBe(undefined)
+  expect(parseWaitReply(`{"select":true${' '.repeat(49)}}`)).toBe('select')
+  expect(parseWaitReply(`{"select":true${' '.repeat(50)}}`)).toBe('bad')
+  expect(parseAnswerReply(`{${' '.repeat(63)}}`)).toEqual({ kind: 'bad' })
+})
+
+const BODY_RECORD = buildRecord({ nowMs: 5_000_500, sessionId: 's', root: '/p/q/', model: 'm', version: 'v', title: null, effort: null, usage: { startedAt: 5_000_000, context: { window: 10 }, rateLimits: [] } })
+
+test('body: for an app that did not ask it is byte for byte the body of 1.9.0, but for the mod\'s version and reply_max after it (a record with no limits, so with no read_at)', () => {
+  const snap = { ...emptySnap(), seq: 7, main: 'busy 4', agents: { a1: 'busy 5' }, handoff: true, background: true }
+  const text = updateText(buildUpdate(snap, true, BODY_RECORD, 6, true, null, null, { asks: { main: null, agents: {} }, surface: 'terminal' })).text
+  const was190 = JSON.stringify({
+    v: 1,
+    kind: 'update',
+    seq: 7,
+    mod: '1.9.0',
+    reads_tabs: true,
+    can_update: true,
+    interactive: true,
+    surface: 'terminal',
+    record: BODY_RECORD,
+    state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
+  })
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.12.0","reply_max":128'))
+  expect(text).not.toContain('"step"')
+  expect(text).not.toContain('"prompt"')
+})
+
+test('body: for an app that asks, state.step and state.prompt come last in state, step first, with their keys in order', () => {
+  const step: Step = { k: 'tool', tool: 'Bash', detail: 'xcodebuild', agent: 'builder', more: 1, at: 1765160123 }
+  const prompt = { at: 1765159000, pct: 40, pct_at: 1765159600 }
+  const u = buildUpdate({ ...emptySnap(), main: 'busy 4', handoff: true, background: true }, true, BODY_RECORD, 6, true, null, null, { asks: { main: null, agents: {} }, step, prompt })
+  const state = JSON.parse(updateText(u).text).state
+  expect(Object.keys(state)).toEqual(['main', 'agents', 'ask', 'handoff', 'background', 'step', 'prompt'])
+  expect(Object.keys(state.step)).toEqual(['k', 'tool', 'detail', 'agent', 'more', 'at'])
+  expect(Object.keys(state.prompt)).toEqual(['at', 'pct', 'pct_at'])
+  expect(state.step).toEqual(step)
+  // none: no key, never null
+  const bare = JSON.parse(updateText(buildUpdate(emptySnap(), true, BODY_RECORD, 6, true, null, null, { step: null, prompt: null })).text).state
+  expect(Object.keys(bare)).toEqual(['main', 'agents', 'ask'])
+  // the end message says no reply_max
+  expect(Object.keys(buildEnd(1, 's'))).toEqual(['v', 'kind', 'seq', 'mod', 'session_id'])
+  // the step survives a body cut to fit its limit
+  const big = buildUpdate({ ...emptySnap(), main: 'waiting 1' }, true, BODY_RECORD, 6, true, { read_at: 1, windows: [[{ n: 'x'.repeat(80) }]] }, null, {
+    asks: { main: { kind: 'question', questions: [{ question: 'q'.repeat(400), options: ['a'], multi: false }] }, agents: {} },
+    step,
+    prompt,
+  })
+  const cut = JSON.parse(updateText(big, { ...WIRE_LEGACY, bodyMax: 700 }).text)
+  expect(cut.state.step).toEqual(step)
+  expect(cut.state.prompt).toEqual(prompt)
+})
+
+// ---------------------------------------------------------------- the hooks, through the kit
+
+// A session whose app asks for the step; `body` makes the mod send and gives the body it sent
+const asking = (on: any, o: Opts = {}) => wire(on, { fetch: () => STEPS_REPLY, ...o })
+const body = async ($: any, w: ReturnType<typeof wire>) => {
+  await $.session.measure({ context: w.usage.context, rateLimits: [], changed: [] })
+  await w.clock.settle()
+  return last(w)
+}
+// A time passes: the mocked clock moves, and a send tells the session.append hook the clock
+const tick = async ($: any, w: ReturnType<typeof wire>, ms: number) => {
+  await w.clock.advance(ms)
+  await body($, w)
+}
+const append = ($: any, door: string, content: unknown, origin: unknown, agentId?: string) =>
+  $.session.append({ door, message: { type: door === 'prompt' || door === 'tool-result' ? 'user' : 'assistant', content }, origin, ...(agentId !== undefined ? { agentId } : {}) })
+const typed = ($: any, kind = 'composer') => append($, 'prompt', [{ type: 'text', text: 'hi' }], { kind })
+// What the user's own prompt does: the hook, then its row 100 ms later
+const hisPrompt = async ($: any, w: ReturnType<typeof wire>, kind = 'composer') => {
+  await prompt($)
+  await typed($, kind)
+  await w.clock.settle()
+}
+const opens = ($: any, id: string, name: string, input: unknown, agentId?: string) => append($, 'response', [{ type: 'tool_use', id, name, input }], { kind: 'model' }, agentId)
+const closes = ($: any, id: string, agentId?: string) => append($, 'tool-result', [{ type: 'tool_result', tool_use_id: id, content: 'out' }], { kind: 'tool' }, agentId)
+const says = ($: any, text: string, agentId?: string) => append($, 'response', [{ type: 'text', text }], { kind: 'model' }, agentId)
+const stepOfBody = (b: any) => b.state.step
+const near = (got: number, want: number) => expect([got >= want, got <= want + 2]).toEqual([true, true])
+const SEC = NOW / 1000
+
+test('hook: session.append is registered once, at the doors prompt, response and tool-result, and the event passes on unchanged', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  const row = { door: 'response', message: { type: 'assistant', content: [{ type: 'text', text: 'hello' }] }, origin: { kind: 'model' } }
+  const r = await ($ as any).session.append(row)
+  expect(r).toEqual({ message: row.message })
+  // a row at a door of another kind does nothing and fails nothing
+  await ($ as any).session.append({ door: 'attachment', message: { type: 'attachment', content: [] }, origin: { kind: 'engine' } })
+  await w.clock.settle()
+})
+
+test('hook: an app that says steps gets state.step for a main call open, and no other app does; the call closes by its result row', async ($, on) => {
+  const w = asking(on, { home: { HOME: '/home/t' } })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'cd /x && xcodebuild -project a' })
+  let b = await body($, w)
+  expect(stepOfBody(b)).toEqual({ k: 'tool', tool: 'Bash', detail: 'xcodebuild', more: 0, at: expect.any(Number) })
+  near(stepOfBody(b).at, SEC)
+  expect(Object.keys(b.state).slice(-2)).toEqual(['step', 'prompt'])
+  await closes($, 'tu1')
+  b = await body($, w)
+  expect(stepOfBody(b)).toEqual({ k: 'model', more: 0, at: expect.any(Number) })
+})
+
+test('hook: an app that does not say steps gets a body with reply_max and nothing new, whatever the rows say', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  const b = await body($, w)
+  expect(b.reply_max).toBe(128)
+  expect(b.mod).toBe('1.12.0')
+  expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
+})
+
+test('hook: with two apps, only the one that said steps gets step and prompt', { options: { extraBundleIds: 'com.a.b' } }, async ($, on) => {
+  const w = wire(on, { fetch: e => (e.init?.socketPath.includes('com.a.b') ? STEPS_REPLY : ok) })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  await body($, w)
+  const lastTwo = w.sent.slice(-2)
+  const mine = lastTwo.find(s => s.path.includes('com.a.b'))!.body
+  const other = lastTwo.find(s => !s.path.includes('com.a.b'))!.body
+  expect(stepOfBody(mine)).toMatchObject({ k: 'tool', tool: 'Bash', detail: 'make' })
+  expect(mine.state.prompt).toBeDefined()
+  expect(other.state.step).toBeUndefined()
+  expect(other.state.prompt).toBeUndefined()
+  expect(other.reply_max).toBe(128)
+})
+
+test('hook: while no app asks the calls are not kept; one that asks later sees no step until a row is seen', async ($, on) => {
+  let says1 = false
+  const w = wire(on, { fetch: () => (says1 ? STEPS_REPLY : ok) })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  let b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  says1 = true
+  // the reply to this send says steps; the call that was open before is not known
+  b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  expect(b.state.prompt).toBeDefined()
+  await opens($, 'tu2', 'Read', { file_path: '/a/b.ts' })
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'tool', tool: 'Read', detail: 'b.ts', more: 0 })
+})
+
+test('hook: when the app stops asking the calls are emptied and the user\'s prompt\'s time is kept', async ($, on) => {
+  let says1 = true
+  const w = wire(on, { fetch: () => (says1 ? STEPS_REPLY : ok) })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  let b = await body($, w)
+  const promptAt = b.state.prompt.at
+  near(promptAt, SEC)
+  expect(stepOfBody(b)).toMatchObject({ tool: 'Bash' })
+  // one send gets no steps (a failed send does the same): the body after it has nothing new
+  says1 = false
+  await body($, w)
+  b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  expect(b.state.prompt).toBeUndefined()
+  // the app asks again: the call is gone and no step shows until a row is seen; the time spent is as it was
+  says1 = true
+  await body($, w)
+  b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  expect(b.state.prompt.at).toBe(promptAt)
+  await says($, 'back')
+  b = await body($, w)
+  expect(b.state.step).toEqual({ k: 'model', more: 0, at: expect.any(Number) })
+  expect(b.state.prompt.at).toBe(promptAt)
+})
+
+test('hook: a failed send takes the app off the steps set as it does the other wire sets', async ($, on) => {
+  let fail = false
+  const w = wire(on, { fetch: () => (fail ? { value: { status: 500, ok: false, text: '' } } : STEPS_REPLY) })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  fail = true
+  await body($, w)
+  fail = false
+  // the send that failed took it off; the next one carries nothing new and its reply puts it back
+  expect((await body($, w)).state.step).toBeUndefined()
+  await opens($, 'tu2', 'Read', { file_path: 'f.ts' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Read' })
+})
+
+test('hook: no new $ call and no send: a row, a call closing and a call opening ask for none', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await w.clock.settle()
+  const sends = w.sent.length
+  const runs = w.runs.length
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  await closes($, 'tu1')
+  await says($, '40% - 2/5')
+  await opens($, 'tu2', 'Bash', { command: 'make' })
+  await w.clock.settle()
+  expect(w.sent.length).toBe(sends)
+  expect(w.runs.length).toBe(runs)
+  // the next heartbeat carries it
+  await w.clock.advance(10_000)
+  expect(stepOfBody(last(w))).toMatchObject({ k: 'tool', tool: 'Bash' })
+})
+
+test('hook: nothing of the step or the prompt is written to $.state', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'tu1', 'Bash', { command: 'secret-program --token abc' })
+  await says($, '40% - 2/5')
+  await body($, w)
+  const saved = JSON.stringify(w.saved)
+  for (const word of ['secret-program', 'tu1', 'Bash', 'abc', '40%', 'pct', 'prompt', 'step']) expect([word, saved.includes(word)]).toEqual([word, false])
+})
+
+test('hook: the user\'s prompt: the body carries its time, and its stated percentage with when it was stated', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await tick($, w, 8000)
+  await says($, 'Working.\n40% - 2/5 steps')
+  await tick($, w, 5000)
+  const b = await body($, w)
+  expect(Object.keys(b.state.prompt)).toEqual(['at', 'pct', 'pct_at'])
+  near(b.state.prompt.at, SEC)
+  expect(b.state.prompt.pct).toBe(40)
+  near(b.state.prompt.pct_at, SEC + 8)
+  // a body built while the session is at rest carries none
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  expect((await body($, w)).state.prompt).toBeUndefined()
+})
+
+test('hook: the rest flag is no when the prompt\'s hook is entered while an agent is busy: the user\'s prompt then removes no call of the main thread', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'open', 'Bash', { command: 'make' })
+  await subStartAs($, 'a1', 'general-purpose')
+  // the turn ends with the call's close missed; main is idle and the agent works on: not at rest
+  await stop($)
+  await w.clock.settle()
+  expect([word(last(w).state.main), Object.keys(last(w).state.agents)]).toEqual(['idle', ['a1']])
+  await prompt($)
+  await typed($)
+  const b = await body($, w)
+  expect(word(b.state.main)).toBe('busy')
+  expect(stepOfBody(b)).toMatchObject({ k: 'tool', tool: 'Bash' })
+})
+
+test('hook: the rest flag is what the last snapshot noted at the entry of classic.UserPromptSubmit: the user\'s prompt at rest removes main\'s stale call although main is busy when the row comes', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'stale', 'Bash', { command: 'make' })
+  // the turn ends with the call's close missed; main is idle, nothing else runs
+  await stop($)
+  await w.clock.settle()
+  expect(word(last(w).state.main)).toBe('idle')
+  // the user's next prompt: the hook turns main busy before the row comes
+  await prompt($)
+  await w.clock.settle()
+  expect(word((await body($, w)).state.main)).toBe('busy')
+  // the stale call is still in the table until the prompt's row (the step is it)
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  await typed($)
+  const b = await body($, w)
+  expect(word(b.state.main)).toBe('busy')
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+})
+
+test('hook: a prompt typed while a turn runs removes no call: the row comes at the door queue or delivery', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'live', 'Bash', { command: 'sleep 60' })
+  // the hook at once, a row at the door queue (engine), later a row at the door delivery (composer)
+  await prompt($)
+  await append($, 'queue', [{ type: 'text', text: 'also this' }], { kind: 'engine' })
+  await w.clock.settle()
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash', detail: 'sleep' })
+  // the clock moves before the delivery row, so a prompt the row started would show a later time
+  await tick($, w, 5000)
+  await closes($, 'live')
+  await append($, 'delivery', [{ type: 'text', text: 'also this' }], { kind: 'composer' })
+  const b = await body($, w)
+  // the time spent goes on from the prompt before it
+  near(b.state.prompt.at, SEC)
+})
+
+test('hook: a refused call is closed by its result row, with no PostToolUse or PostToolUseFailure after it', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'denied', 'Bash', { command: 'git add -A' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash', detail: 'git' })
+  await closes($, 'denied')
+  expect(stepOfBody(await body($, w))).toMatchObject({ k: 'model' })
+})
+
+test('hook: PostToolUse and PostToolUseFailure close a call by tool_use_id too', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'p1', 'Bash', { command: 'make' })
+  await opens($, 'p2', 'Read', { file_path: 'f.ts' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash', more: 1 })
+  await tool($, { tool_use_id: 'p1' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Read', more: 0 })
+  await toolFail($, { tool_use_id: 'p2' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ k: 'model' })
+  // an id nothing holds changes nothing
+  await tool($, { tool_use_id: 'nope' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ k: 'model' })
+})
+
+test('hook: a main turn.complete removes the main thread\'s calls, an agent\'s the agent\'s, session.end everything', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await subStart($, 'ag')
+  await opens($, 'm1', 'Bash', { command: 'make' })
+  await opens($, 'a1', 'Read', { file_path: 'f.ts' }, 'ag')
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  await turn($)
+  await w.clock.settle()
+  // main is idle, the agent is busy: its call is the step, with its type
+  expect(stepOfBody(await body($, w))).toMatchObject({ k: 'tool', tool: 'Read', detail: 'f.ts', agent: 'general' })
+  await turn($, { agentId: 'ag' })
+  await w.clock.settle()
+  expect((await body($, w)).state.step).toBeUndefined()
+  await prompt($)
+  await typed($)
+  await opens($, 'm2', 'Bash', { command: 'make' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  // session.end takes everything: with the process going on (reason resume) no step and no prompt are left
+  await ($ as any).session.end({ sessionId: 'sess-1', reason: 'resume' })
+  await w.clock.settle()
+  const after = await body($, w)
+  expect(after.state.step).toBeUndefined()
+  expect(after.state.prompt).toBeUndefined()
+})
+
+test('hook: a /clear (session.end, reason clear) clears the calls and the prompt, and composerSeen with them', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'm1', 'Bash', { command: 'make' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  await ($ as any).session.end({ sessionId: 'sess-1', reason: 'clear' })
+  await w.clock.settle()
+  const b = await body($, w)
+  expect(b.state.step).toBeUndefined()
+  expect(b.state.prompt).toBeUndefined()
+  // unclassified starts a prompt again, as no composer row has been seen since
+  await prompt($)
+  await typed($, 'unclassified')
+  await typed($, 'unclassified')
+  const c = await body($, w)
+  near(c.state.prompt.at, SEC)
+  // a composer row starts it at its own time, and an unclassified one after it starts none: the clock moves between the rows
+  await tick($, w, 4000)
+  await typed($)
+  await tick($, w, 4000)
+  near((await body($, w)).state.prompt.at, SEC + 4)
+  await typed($, 'unclassified')
+  await tick($, w, 4000)
+  near((await body($, w)).state.prompt.at, SEC + 4)
+})
+
+test('hook: an unclassified prompt starts the time spent while no composer row has been seen, and none after one', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await prompt($)
+  await typed($, 'unclassified')
+  await tick($, w, 4000)
+  let b = await body($, w)
+  near(b.state.prompt.at, SEC)
+  await typed($, 'composer')
+  await tick($, w, 4000)
+  b = await body($, w)
+  near(b.state.prompt.at, SEC + 4)
+  await typed($, 'unclassified')
+  await tick($, w, 4000)
+  b = await body($, w)
+  near(b.state.prompt.at, SEC + 4)
+})
+
+// The kit passes plain data only ("$.session.append argument: not plain data"), so a message that throws when read cannot be
+// raised through it: noteRow's own test ("while no app asks, nothing of a row's message is read, even one that throws when
+// read") holds that, and here rows of odd shapes, which the hook must pass on and not fail on
+test('hook: rows of odd shapes fail nothing, with an app asking or not, and the next row is read', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  const odd = [
+    { door: 'response', origin: { kind: 'model' } },
+    { door: 'response', message: null, origin: { kind: 'model' } },
+    { door: 'response', message: { content: 'plain text' }, origin: { kind: 'model' } },
+    { door: 'response', message: { content: [null, 7, 'x', [], { type: 'tool_use' }, { type: 'tool_use', id: 5 }, { type: 'text', text: 7 }] }, origin: { kind: 'model' } },
+    { door: 'tool-result', message: { content: [{ type: 'tool_result' }, { type: 'tool_result', tool_use_id: {} }] }, origin: { kind: 'tool' } },
+    { door: 'prompt', message: { content: [] } },
+    { door: 'prompt', message: { content: [] }, origin: null },
+    { door: 'prompt', message: { content: [] }, origin: { kind: 7 } },
+  ]
+  for (const row of odd) expect(await ($ as any).session.append(row)).toEqual({ message: (row as any).message })
+  await opens($, 'ok', 'Bash', { command: 'make' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+})
+
+test('hook: the user\'s prompt\'s time is kept while no app asks and is sent once one does', async ($, on) => {
+  let says1 = false
+  const w = wire(on, { fetch: () => (says1 ? STEPS_REPLY : ok) })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await tick($, w, 20_000)
+  expect((await body($, w)).state.prompt).toBeUndefined()
+  says1 = true
+  await body($, w)
+  const b = await body($, w)
+  near(b.state.prompt.at, SEC)
+})
+
+test('hook: marked background work is not rest: the prompt is kept and sent 90 s after main\'s turn ended', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await stop($, { background_tasks: [{ type: 'shell', id: 'bg1', status: 'running' }] })
+  await turn($)
+  await w.clock.settle()
+  expect(last(w).state.background).toBe(true)
+  await tick($, w, 90_000)
+  let b = await body($, w)
+  expect(word(b.state.main)).toBe('idle')
+  near(b.state.prompt.at, SEC)
+  // the notice comes at the door prompt, kind task-notification, which starts none; the Stop that follows has no mark
+  await prompt($)
+  await typed($, 'task-notification')
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  b = await body($, w)
+  expect(b.state.prompt).toBeUndefined()
+})
+
+test('hook: work that starts more than 60 s after a rest with no mark began drops the prompt; one within 60 s keeps it', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  await tick($, w, 50_000)
+  // a delivery starts the next turn within 60 s: the user's prompt's time stands
+  await prompt($)
+  await typed($, 'peer')
+  let b = await body($, w)
+  near(b.state.prompt.at, SEC)
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  await tick($, w, 70_000)
+  await prompt($)
+  await typed($, 'task-notification')
+  b = await body($, w)
+  expect(word(b.state.main)).toBe('busy')
+  expect(b.state.prompt).toBeUndefined()
+})
+
+test('hook: thinking\'s time is not the earlier turn\'s: a turn a delivery starts shows its own start', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'm1', 'Bash', { command: 'make' })
+  await closes($, 'm1')
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  await tick($, w, 20_000)
+  await prompt($)
+  await typed($, 'peer')
+  const b = await body($, w)
+  expect(b.state.step.k).toBe('model')
+  near(b.state.step.at, SEC + 20)
+})
+
+// The agents' replays. An agent's call, its type from SubagentStart, rows with agentId; main's word is the mod's own.
+const AGENT_ID = 'af3a6a4ffa3feec92'
+const subStartAs = ($: any, id: string, type: string) => $.classic.SubagentStart({ agent_id: id, agent_type: type })
+
+// The first round of an interactive session, by event kind and order, as the mod sees them: the user's prompt; then, five times, the agent's launch by a
+// main Agent call (opened, closed by PostToolUse, classic.SubagentStart), main's one Stop that lists the agent as a running
+// task, and main's turn.complete; the agent works; the hand-back, whose hook (classic.UserPromptSubmit) and whose agent's
+// classic.SubagentStop come in either order and then the peer row; the next agent's launch inside the hand-back's turn. No
+// Stop and no turn.complete is added to those of that round: the last hand-back's Stop lists no task.
+const replayInteractive = (stopFirst: boolean) => async ($: any, on: any) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  const promptAt = SEC
+  const bg = (id: string) => ({ background_tasks: [{ type: 'subagent', id, status: 'running' }] })
+  const launch = async (round: number) => {
+    const id = `${AGENT_ID}${round}`
+    await opens($, `agent-call-${round}`, 'Agent', { subagent_type: 'general-purpose', prompt: 'secret prompt' })
+    await w.clock.advance(200)
+    await tool($, { tool_use_id: `agent-call-${round}`, tool_name: 'Agent' })
+    await closes($, `agent-call-${round}`)
+    await subStartAs($, id, 'general-purpose')
+  }
+  // main's turn ends with the agent as a running task
+  const endTurn = async (list: object) => {
+    await stop($, list)
+    await turn($)
+    await w.clock.settle()
+  }
+  await launch(0)
+  await endTurn(bg(`${AGENT_ID}0`))
+  for (let round = 0; round < 5; round++) {
+    const id = `${AGENT_ID}${round}`
+    let b = await body($, w)
+    expect(word(b.state.main)).toBe('idle')
+    expect(b.state.background).toBe(true)
+    // the agent's rows: a Bash call opens, and while it is open the step is that call with the agent's type
+    await opens($, `agent-bash-${round}`, 'Bash', { command: 'sleep 8' }, id)
+    b = await body($, w)
+    expect(stepOfBody(b)).toEqual({ k: 'tool', tool: 'Bash', detail: 'sleep', agent: 'general-purpose', more: 0, at: expect.any(Number) })
+    near(b.state.prompt.at, promptAt)
+    // the call closes: the agent alone
+    await tick($, w, 8000)
+    await closes($, `agent-bash-${round}`, id)
+    b = await body($, w)
+    expect(stepOfBody(b)).toEqual({ k: 'agent', agent: 'general-purpose', more: 0, at: expect.any(Number) })
+    near(b.state.prompt.at, promptAt)
+    // the hand-back: the hook and the agent's stop, in the order of this run
+    if (stopFirst) {
+      await subStop($, id)
+      await w.clock.settle()
+      b = await body($, w)
+      // the agent is gone but the mark stands, so the session is not at rest and the prompt is sent
+      near(b.state.prompt.at, promptAt)
+      await prompt($)
+    } else {
+      await prompt($)
+      await subStop($, id)
+    }
+    await typed($, 'peer')
+    await w.clock.settle()
+    b = await body($, w)
+    expect(word(b.state.main)).toBe('busy')
+    near(b.state.prompt.at, promptAt)
+    expect(b.state.step).toMatchObject({ k: 'model' })
+    if (round < 4) {
+      // the next agent is launched inside the hand-back's turn, which one Stop and one turn.complete end
+      await launch(round + 1)
+      b = await body($, w)
+      expect(word(b.state.main)).toBe('busy')
+      near(b.state.prompt.at, promptAt)
+      await endTurn(bg(`${AGENT_ID}${round + 1}`))
+    } else {
+      await endTurn({})
+    }
+  }
+  // all done: at rest, no prompt is sent
+  const end = await body($, w)
+  expect(word(end.state.main)).toBe('idle')
+  expect(end.state.prompt).toBeUndefined()
+  expect(end.state.step).toBeUndefined()
+}
+test('replay of the first round by kind and order (an interactive session), each hand-back with the hook first: the step is the agent\'s call while only the agent works, and the prompt\'s time runs across the five hand-backs', replayInteractive(false))
+test('replay of the first round by kind and order (an interactive session), each hand-back with the agent\'s stop first: the step is the agent\'s call while only the agent works, and the prompt\'s time runs across the five hand-backs', replayInteractive(true))
+
+// The order of a claude -p session, as two replays of one sequence: main's turn never ends (no Stop), three Agent calls, three agents, their calls
+// at +0, +3 s and +3 s. With no composer row (claude -p, `unclassified` prompt) an agent's call open while main is busy is the
+// step (2c); after a composer row the same sequence says thinking at those points (2d) and is the same everywhere else.
+const replayPrintMode = (composer: boolean) => async ($: any, on: any) => {
+  const w = composer ? asking(on) : asking(on, { surfaces: [] })
+  await start($, composer)
+  await w.clock.settle()
+  await prompt($)
+  await typed($, composer ? 'composer' : 'unclassified')
+  await w.clock.settle()
+  const viaCall = (want: object) => (composer ? { k: 'model' } : want)
+  let b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+  near(b.state.prompt.at, SEC)
+  // main launches three Agent calls: main waits for its agents (2b: the agent's type from the call)
+  await opens($, 'ca', 'Agent', { subagent_type: 'general-purpose' })
+  await opens($, 'cb', 'Agent', { subagent_type: 'general-purpose' })
+  await opens($, 'cc', 'Agent', { subagent_type: 'general-purpose' })
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'agent', agent: 'general-purpose', more: 0 })
+  // a Bash call of main beside them: 2a, main's other calls counted
+  await opens($, 'cm', 'Bash', { command: 'git status' })
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'tool', tool: 'Bash', detail: 'git', more: 3 })
+  await closes($, 'cm')
+  // the Agent calls close within 1.3 s, the agents start
+  for (const [call, id] of [['ca', 'a1'], ['cb', 'a2'], ['cc', 'a3']] as const) {
+    await tool($, { tool_use_id: call, tool_name: 'Agent' })
+    await closes($, call)
+    await subStartAs($, id, 'general-purpose')
+  }
+  // main's word stays busy throughout (no Stop until the end): no agent's call is open yet: thinking (2d)
+  b = await body($, w)
+  expect(word(b.state.main)).toBe('busy')
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+  // each agent runs a Bash call: with no composer row the one open longest is the step (2c), with the agent's type
+  await opens($, 'x1', 'Bash', { command: 'sleep 5; echo A' }, 'a1')
+  await tick($, w, 3000)
+  await opens($, 'x2', 'Bash', { command: 'sleep 3; echo C' }, 'a3')
+  await opens($, 'x3', 'Bash', { command: 'sleep 8; echo B' }, 'a2')
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject(viaCall({ k: 'tool', tool: 'Bash', detail: 'sleep', agent: 'general-purpose', more: 2 }))
+  if (!composer) {
+    expect(stepOfBody(b)).toEqual({ k: 'tool', tool: 'Bash', detail: 'sleep', agent: 'general-purpose', more: 2, at: expect.any(Number) })
+    near(stepOfBody(b).at, SEC + 0)
+  }
+  await closes($, 'x1', 'a1')
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject(viaCall({ k: 'tool', agent: 'general-purpose', more: 1 }))
+  await closes($, 'x2', 'a3')
+  await closes($, 'x3', 'a2')
+  // no agent call open: thinking again (2d)
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+  near(b.state.prompt.at, SEC)
+  // an agent that waits at a permission: no step
+  await opens($, 'x4', 'Bash', { command: 'make' }, 'a1')
+  await ($ as any).classic.PermissionRequest({ tool_name: 'Bash', tool_input: {}, agent_id: 'a1' })
+  await w.clock.settle()
+  b = await body($, w)
+  expect(stepOfBody(b)).toBeUndefined()
+  await closes($, 'x4', 'a1')
+}
+test('replay of a claude -p session\'s order (claude -p): one main turn, three agents, no composer row: the step is main\'s call (2a), the Agent call as 3 (2b), the agents\' call open longest (2c), thinking when none is (2d)', replayPrintMode(false))
+test('replay of a claude -p session\'s order after a composer row: thinking wherever the first replay gave an agent\'s call by 2c, the same step everywhere else', replayPrintMode(true))
+
+test('hook: the agent\'s type is kept from SubagentStart only while an app asks; an agent with no type reads "agent"', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await ($ as any).classic.SubagentStart({ agent_id: 'typeless' })
+  await ($ as any).classic.SubagentStart({ agent_id: 'weird', agent_type: 'has space' })
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  const b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'agent', agent: 'agent', more: 1 })
+})
+
+test('hook: a SubagentStop for an agent that never started changes nothing, and the real agent goes with its type and calls', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await subStartAs($, 'real', 'builder')
+  await opens($, 'r1', 'Read', { file_path: 'x.ts' }, 'real')
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Read', agent: 'builder' })
+  await subStop($, 'ghost')
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Read', agent: 'builder' })
+  await subStop($, 'real')
+  expect((await body($, w)).state.step).toBeUndefined()
+})
+
+test('hook: a question or a permission main waits at gives no step; the step comes back after the answer', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'q1', 'AskUserQuestion', { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] })
+  await perm($, { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] } })
+  await w.clock.settle()
+  let b = await body($, w)
+  expect(word(b.state.main)).toBe('waiting')
+  expect(b.state.step).toBeUndefined()
+  await closes($, 'q1')
+  await tool($, { tool_use_id: 'q1' })
+  b = await body($, w)
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+})
+
+test('hook: an agent whose stop lands while the hand-back\'s prompt hook waits for the hooks beneath stays removed', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await subStartAs($, 'a1', 'general-purpose')
+  await stop($)
+  let b = await body($, w)
+  expect([word(b.state.main), Object.keys(b.state.agents)]).toEqual(['idle', ['a1']])
+  // the hand-back's prompt: the agent's SubagentStop is heard while this hook is inside next(e)
+  w.duringPrompt = () => subStop($, 'a1')
+  await prompt($)
+  b = await body($, w)
+  expect([word(b.state.main), b.state.agents]).toEqual(['busy', {}])
+  await stop($)
+  b = await body($, w)
+  expect([word(b.state.main), b.state.agents, b.state.step]).toEqual(['idle', {}, undefined])
+})
+
+test('hook: the hooks beneath still run: every hook returns what the hooks beneath returned (the new ones included)', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  w.promptResult = { sessionTitle: 'T' }
+  expect(await prompt($)).toEqual({ sessionTitle: 'T' })
+  expect(await subStartAs($, 'z', 'x')).toEqual({})
+  expect(await subStop($, 'z')).toEqual({})
+  const r = await typed($)
+  expect(r).toEqual({ message: { type: 'user', content: [{ type: 'text', text: 'hi' }] } })
+  await w.clock.settle()
+})
+
+// ---------------------------------------------------------------- a handoff started from the phone
+
+const HID_RE = /^[0-9a-f]{16}$/
+const GO_SAY = 'The next prompt is queued. To load it: `/clear`, then `go`.'
+const QUEUED_OUT = `ok\n${HANDOFF_LINE}\n`
+const HAND_REPLY = { value: { status: 200, ok: true, text: '{"wait":true,"hand":1}' } }
+const NO_HAND_REPLY = { value: { status: 200, ok: true, text: '{"wait":true}' } }
+const isWait = (e: any) => String(e.url).endsWith('/v1/wait')
+
+test('handoff pure: the constants', () => {
+  expect([HANDOFF_GO_TEXT, CC_MIN_HANDOFF_VERSION, MOD_NAME]).toEqual(['go', '2.1.339', 'usage-feed'])
+  expect(HANDOFF_LINE).toBe('To load it in this terminal: `/clear`, then `go`.')
+})
+
+test('handoff pure: an id is 16 lowercase hex digits and every counter gives another', () => {
+  const ids = [1, 2, 3].map(counter => handoffIdOf({ sessionId: 's1', nowS: 5, counter }))
+  for (const id of ids) expect(HID_RE.test(id)).toBe(true)
+  expect(new Set(ids).size).toBe(3)
+  expect(handoffIdOf({ sessionId: 's1', nowS: 5, counter: 1 })).toBe(ids[0])
+  expect(handoffIdOf({ sessionId: 's2', nowS: 5, counter: 1 })).not.toBe(ids[0])
+})
+
+test('isGoHandoff: the three forms of the sentence, each with `/clear` and `go` bare or in backticks, are accepted', () => {
+  for (const clear of ['`/clear`', '/clear'])
+    for (const go of ['`go`', 'go'])
+      for (const joiner of [' then ', ', then ', ' and then ', ', and then ', ' and  then '])
+        for (const lead of ['', 'To load it: ', 'Type ']) {
+          const text = `${lead}${clear}${joiner}${go}.`
+          expect([text, isGoHandoff(text)]).toEqual([text, true])
+        }
+  expect(isGoHandoff('Done.\n\nTo load it in this terminal: `/clear`, then `go`.\n\nThe rest.')).toBe(true)
+  expect(isGoHandoff('`/CLEAR` THEN `GO`')).toBe(true)
+})
+
+test('isGoHandoff: two more sentences are accepted, one with `claude go` after `go` (the mark, not the matcher, refuses these)', () => {
+  expect(isGoHandoff('Ready: `/clear` and then `go` start the next one.')).toBe(true)
+  expect(isGoHandoff('Either `/clear` and then `go` works, as does `claude go` from scratch.')).toBe(true)
+})
+
+test('isGoHandoff: a code span that holds more than go, and a claude go line, are not it', () => {
+  for (const bad of [
+    'Type `/clear` then `go <task>`.',
+    'Type `/clear` and then `claude go`.',
+    'Type `/clear`, then `go now`.',
+    'In a new terminal: `claude "go <task>"`.',
+    'In a new terminal, run `claude go`.',
+    'Type `/clear`, then go-ahead.',
+    'Type `/clear`, then gone.',
+  ])
+    expect([bad, isGoHandoff(bad)]).toEqual([bad, false])
+})
+
+test('isGoHandoff: a sentence with not, n\'t, no longer, cannot or never is not it, whatever else it says', () => {
+  for (const bad of [
+    '`/clear` and then `go` here will not work.',
+    '`/clear` and then `go` here won\'t work.',
+    '`/clear` and then `go` no longer works here.',
+    '`/clear` and then `go` cannot load it.',
+    '`/clear` and then `go` never loads it.',
+    'Do not type `/clear`, then `go`.',
+  ])
+    expect([bad, isGoHandoff(bad)]).toEqual([bad, false])
+  // another sentence's negation does not count
+  expect(isGoHandoff('It is not loaded yet. Type `/clear`, then `go`.')).toBe(true)
+})
+
+test('isGoHandoff: a refusal-like line is not it, nor is a notice that holds "not"', () => {
+  const refusal =
+    'ERROR x /w/p: /w/p/1.md h | and `/clear` and then `go` start a different one, not this one. Nothing else changed.'
+  expect(isGoHandoff(refusal)).toBe(false)
+  expect(isGoHandoff('This one is not started: /clear, then go, starts it.')).toBe(false)
+})
+
+test('isGoHandoff: /clear and go in two sentences or on two lines, go with no /clear, and a text that is not a string are not it', () => {
+  for (const bad of [
+    'Type `/clear`. Then `go`.',
+    'Type `/clear`; then `go`.',
+    'Type `/clear`\nthen `go`',
+    'Type `/clear`, then\n`go`',
+    'Then `go`.',
+    'Type `go` then `/clear`.',
+    'Type `/clear` then.',
+    'Type `x/clear` then `go`.',
+    '',
+  ])
+    expect([bad, isGoHandoff(bad)]).toEqual([bad, false])
+  for (const bad of [undefined, null, 5, {}, ['/clear then go'], true]) expect([bad, isGoHandoff(bad)]).toEqual([bad, false])
+})
+
+test('sawQueuedLine: the hook\'s line as a whole line is seen, with other lines around it and with spaces at its ends', () => {
+  expect(sawQueuedLine(HANDOFF_LINE)).toBe(true)
+  expect(sawQueuedLine(`ok\n${HANDOFF_LINE}\nmore text.`)).toBe(true)
+  expect(sawQueuedLine(`  ${HANDOFF_LINE}  `)).toBe(true)
+  expect(sawQueuedLine(`x\r\n${HANDOFF_LINE}\r\n`)).toBe(true)
+})
+
+test('sawQueuedLine: the line inside a longer line, a refusal-like line, two notice-like lines and an output that is not a string are not seen', () => {
+  expect(sawQueuedLine(`note: ${HANDOFF_LINE}`)).toBe(false)
+  expect(sawQueuedLine(`${HANDOFF_LINE} More.`)).toBe(false)
+  expect(sawQueuedLine('> ' + HANDOFF_LINE)).toBe(false)
+  expect(sawQueuedLine('To load it in this terminal: `/clear`, then `go`')).toBe(false)
+  expect(sawQueuedLine('ERROR x /w/p, and `/clear` and then `go` start a different one, not this one.')).toBe(false)
+  expect(sawQueuedLine('This one is not started: /clear, then go, starts it.')).toBe(false)
+  expect(sawQueuedLine('Either `/clear` and then `go` works, as does `claude go` from scratch.')).toBe(false)
+  for (const bad of [undefined, null, 5, {}, [HANDOFF_LINE], true]) expect([bad, sawQueuedLine(bad)]).toEqual([bad, false])
+})
+
+test('queuedMark: a main-thread Bash call\'s stdout only: not another tool, not a subagent\'s call, not stderr, not a non-string', () => {
+  const call = (extra: object) => ({ tool_name: 'Bash', tool_response: { stdout: QUEUED_OUT, stderr: '' }, ...extra })
+  expect(queuedMark(call({}))).toBe(true)
+  expect(queuedMark(call({ tool_name: 'Read' }))).toBe(false)
+  expect(queuedMark(call({ tool_name: 'Grep' }))).toBe(false)
+  expect(queuedMark(call({ agent_id: 'a1' }))).toBe(false)
+  expect(queuedMark(call({ tool_response: { stdout: '', stderr: QUEUED_OUT } }))).toBe(false)
+  expect(queuedMark(call({ tool_response: QUEUED_OUT }))).toBe(false)
+  expect(queuedMark(call({ tool_response: { stdout: [QUEUED_OUT] } }))).toBe(false)
+  expect(queuedMark(call({ tool_response: null }))).toBe(false)
+  for (const bad of [undefined, null, 'x', 5]) expect(queuedMark(bad)).toBe(false)
+})
+
+// The Stop's step on the pure state: the flag, and the id
+const stopOn = (h: Hand, text: string, nowS = 7) => handAtStop(h, text, 's', nowS)
+const marked = (): Hand => ({ ...emptyHand(), queued: true })
+
+test('handoff pure: a go-handoff reply in a session with the mark sets the flag and makes an id; two such Stops give two ids', () => {
+  const h = marked()
+  expect(stopOn(h, GO_SAY)).toBe(true)
+  const first = h.id
+  expect(HID_RE.test(first ?? '')).toBe(true)
+  noteHandWord(h, 'busy', true)
+  expect(h.id).toBeNull()
+  expect(stopOn(h, GO_SAY)).toBe(true)
+  expect(HID_RE.test(h.id ?? '')).toBe(true)
+  expect(h.id).not.toBe(first)
+  // even in the same second, with no busy word between
+  const again = h.id
+  expect(stopOn(h, GO_SAY)).toBe(true)
+  expect(h.id).not.toBe(again)
+})
+
+test('handoff pure: with no mark a go-handoff reply gives neither flag nor id; a reply only isHandoff accepts gives the flag and no id', () => {
+  const h = emptyHand()
+  expect(stopOn(h, GO_SAY)).toBe(false)
+  expect(h.id).toBeNull()
+  const only = 'Start the next session in `~/work/beta` with:\n\n```\nGo on.\n```'
+  expect(isGoHandoff(only)).toBe(false)
+  expect(stopOn(h, only)).toBe(true)
+  expect(h.id).toBeNull()
+  const m = marked()
+  expect(stopOn(m, only)).toBe(true)
+  expect(m.id).toBeNull()
+  expect(stopOn(m, 'A plain reply.')).toBe(false)
+})
+
+test('handoff pure: a busy word that finds the flag true notes that a handoff stood; a second one inside the turn changes the note neither way; a question ends it', () => {
+  const h = marked()
+  stopOn(h, GO_SAY)
+  noteHandWord(h, 'busy', true)
+  expect(h.stood).toEqual({ go: true })
+  expect(h.id).toBeNull()
+  noteHandWord(h, 'busy', false)
+  expect(h.stood).toEqual({ go: true })
+  noteHandWord(h, 'idle', false)
+  expect(h.stood).toEqual({ go: true })
+  noteHandWord(h, 'waiting', false)
+  expect(h.stood).toBeNull()
+  // a handoff only isHandoff made stood without being a go-handoff
+  const o = emptyHand()
+  noteHandWord(o, 'busy', true)
+  expect(o.stood).toEqual({ go: false })
+  // a busy word with no handoff standing notes nothing
+  const n = emptyHand()
+  noteHandWord(n, 'busy', false)
+  expect(n.stood).toBeNull()
+})
+
+test('handoff pure: the rows of a turn: peer, peer-send-message and task-notification at the door prompt are foreign and at the door delivery note nothing; any other kind, at either door, is his', () => {
+  for (const kind of ['peer', 'peer-send-message', 'task-notification']) {
+    const h = emptyHand()
+    noteHandRow(h, { door: 'prompt', origin: { kind } })
+    expect([kind, h.turn]).toEqual([kind, { foreign: true, own: false }])
+    // the same kinds at the door delivery are neither foreign nor his
+    const d = emptyHand()
+    noteHandRow(d, { door: 'delivery', origin: { kind } })
+    expect([kind, d.turn]).toEqual([kind, { foreign: false, own: false }])
+  }
+  for (const kind of ['composer', 'bridge', 'sdk', 'plugin', 'scheduled-trigger', 'unclassified']) {
+    const h = emptyHand()
+    noteHandRow(h, { door: 'prompt', origin: { kind } })
+    expect([kind, h.turn]).toEqual([kind, { foreign: false, own: true }])
+  }
+  const c = emptyHand()
+  noteHandRow(c, { door: 'delivery', origin: { kind: 'composer' } })
+  expect(c.turn).toEqual({ foreign: false, own: true })
+  // a subagent's row, a row at another door, and a row with no kind note nothing
+  const x = emptyHand()
+  noteHandRow(x, { door: 'prompt', agentId: 'a1', origin: { kind: 'coordinator' } })
+  noteHandRow(x, { door: 'prompt', agentId: 'a1', origin: { kind: 'task-notification' } })
+  noteHandRow(x, { door: 'response', origin: { kind: 'composer' } })
+  noteHandRow(x, { door: 'queue', origin: { kind: 'engine' } })
+  noteHandRow(x, { door: 'prompt', origin: {} })
+  noteHandRow(x, { door: 'prompt' })
+  noteHandRow(x, { door: 'prompt', origin: 'peer' })
+  expect(x.turn).toEqual({ foreign: false, own: false })
+})
+
+test('handoff pure: what ends a handoff and what puts it back, by the turn\'s rows', () => {
+  const turnOf = (rows: { door: string; kind: string }[], say = 'A plain reply.', go = true) => {
+    const h = marked()
+    if (go) stopOn(h, GO_SAY)
+    else stopOn(h, 'Start the next session in `~/work/beta` with:\n\n```\nGo on.\n```')
+    const before = h.id
+    noteHandWord(h, 'busy', true)
+    for (const r of rows) noteHandRow(h, { door: r.door, origin: { kind: r.kind } })
+    const flag = stopOn(h, say, 9)
+    return { flag, id: h.id, before }
+  }
+  // not his: put back, with a new id where it was a go-handoff, never the one held before
+  const n = turnOf([{ door: 'prompt', kind: 'task-notification' }])
+  expect(n.flag).toBe(true)
+  expect(HID_RE.test(n.id ?? '')).toBe(true)
+  expect(n.id).not.toBe(n.before)
+  // his: nothing put back
+  expect(turnOf([{ door: 'prompt', kind: 'composer' }])).toMatchObject({ flag: false, id: null })
+  expect(turnOf([])).toMatchObject({ flag: false, id: null })
+  // a typed line inside a notice's turn makes it his
+  expect(turnOf([{ door: 'prompt', kind: 'task-notification' }, { door: 'delivery', kind: 'composer' }])).toMatchObject({ flag: false, id: null })
+  // a handoff that only isHandoff made is put back with no id
+  expect(turnOf([{ door: 'prompt', kind: 'peer' }], 'A plain reply.', false)).toMatchObject({ flag: true, id: null })
+  // a reply that is itself a go-handoff makes a new id whatever the turn was
+  expect(turnOf([{ door: 'prompt', kind: 'composer' }], GO_SAY).flag).toBe(true)
+  // with the mark gone, the put-back keeps the flag but makes no id
+  const g = marked()
+  stopOn(g, GO_SAY)
+  noteHandWord(g, 'busy', true)
+  noteHandRow(g, { door: 'prompt', origin: { kind: 'peer' } })
+  g.queued = false
+  expect(stopOn(g, 'Plain.')).toBe(true)
+  expect(g.id).toBeNull()
+})
+
+test('handoff pure: a question in a turn that is not his ends the handoff for good; a clear forgets everything but the counter', () => {
+  const h = marked()
+  stopOn(h, GO_SAY)
+  noteHandWord(h, 'busy', true)
+  noteHandRow(h, { door: 'prompt', origin: { kind: 'task-notification' } })
+  noteHandWord(h, 'waiting', false)
+  noteHandWord(h, 'busy', false)
+  expect(stopOn(h, 'A plain reply.')).toBe(false)
+  expect(h.id).toBeNull()
+  const c = marked()
+  stopOn(c, GO_SAY)
+  c.running = true
+  clearHand(c)
+  expect(c).toEqual({ ...emptyHand(), counter: 1, running: true })
+})
+
+test('handoff pure: a stray row after the Stop of a turn that was not his changes neither the id nor the flag, and does not make the next turn not his when that turn has a row of his', () => {
+  const h = marked()
+  stopOn(h, GO_SAY)
+  noteHandWord(h, 'busy', true)
+  noteHandRow(h, { door: 'prompt', origin: { kind: 'task-notification' } })
+  expect(stopOn(h, 'A plain reply.')).toBe(true)
+  const id = h.id
+  // the stray row: no busy word, no turn of its own
+  noteHandRow(h, { door: 'prompt', origin: { kind: 'task-notification' } })
+  expect(h.id).toBe(id)
+  // the next turn is his: a busy word, a composer row, a plain reply
+  noteHandWord(h, 'busy', true)
+  noteHandRow(h, { door: 'prompt', origin: { kind: 'composer' } })
+  expect(stopOn(h, 'A plain reply.')).toBe(false)
+  expect(h.id).toBeNull()
+})
+
+const OFFER: Parameters<typeof handoffOffer>[0] = {
+  id: '0123456789abcdef',
+  snap: { ...emptySnap(), main: 'idle 5', handoff: true },
+  asksOpen: false,
+  interactive: true,
+  surface: 'terminal',
+  version: '2.1.339',
+  tty: true,
+}
+
+test('handoffOffer: the truth table, one row for each condition', () => {
+  expect(handoffOffer(OFFER)).toBe(true)
+  const rows: [string, Partial<typeof OFFER>][] = [
+    ['no id held', { id: null }],
+    ['the flag false', { snap: { ...OFFER.snap, handoff: false } }],
+    ['the flag absent', { snap: { ...OFFER.snap, handoff: undefined } }],
+    ['main busy', { snap: { ...OFFER.snap, main: 'busy 5' } }],
+    ['main waiting', { snap: { ...OFFER.snap, main: 'waiting 5' } }],
+    ['no main word yet', { snap: { ...OFFER.snap, main: null } }],
+    ['background work', { snap: { ...OFFER.snap, background: true } }],
+    ['an ask open', { asksOpen: true }],
+    ['not interactive', { interactive: false }],
+    ['the surface desktop', { surface: 'desktop' }],
+    ['the surface daemon', { surface: 'daemon' }],
+    ['no surface', { surface: null }],
+    ['Claude Code 2.1.338', { version: '2.1.338' }],
+    ['no version', { version: undefined }],
+    ['no tty of Terminal\'s', { tty: false }],
+  ]
+  for (const [name, change] of rows) expect([name, handoffOffer({ ...OFFER, ...change })]).toEqual([name, false])
+  expect(handoffOffer({ ...OFFER, version: '2.1.340' })).toBe(true)
+  expect(handoffOffer({ ...OFFER, version: '3.0.0' })).toBe(true)
+  expect(handoffOffer({ ...OFFER, snap: { ...OFFER.snap, background: false } })).toBe(true)
+})
+
+test('handoff pure: parseReply counts "hand" only as an integer of 1 or more, and the longest reply is 81 bytes', () => {
+  expect(parseReply('{"hand":1}')).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false, hand: true })
+  expect(parseReply('{"hand":2}').hand).toBe(true)
+  expect(parseReply('{"steps":1,"hand":1}')).toMatchObject({ steps: true, hand: true })
+  for (const bad of ['{"hand":true}', '{"hand":"1"}', '{"hand":1.5}', '{"hand":0}', '{"hand":-1}', '{"hand":null}', '{}'])
+    expect([bad, 'hand' in parseReply(bad)]).toEqual([bad, false])
+  const longest = `{"tabs":true,"wait":true,"update":"${TOKEN}","asks":4,"steps":1,"hand":1}`
+  expect(bytes(longest)).toBe(81)
+  expect(parseReply(longest)).toEqual({ tabs: true, wait: true, update: TOKEN, asks: true, answers: true, permits: true, steps: true, hand: true })
+})
+
+test('handoff pure: parseWaitReply takes {"handoff":"<16 hex>"} and refuses five shapes', () => {
+  const id = '0123456789abcdef'
+  expect(parseWaitReply(`{"handoff":"${id}"}`)).toEqual({ kind: 'handoff', id })
+  expect(bytes(`{"handoff":"${id}"}`)).toBe(30)
+  expect(parseWaitReply(` { "handoff" : "${id}" } `)).toEqual({ kind: 'handoff', id })
+  // the other replies keep their meaning
+  expect(parseWaitReply('{}')).toBe('none')
+  expect(parseWaitReply('{"select":true}')).toBe('select')
+  for (const bad of [
+    `{"handoff":"${id}","select":true}`,
+    `{"handoff":"${id}","x":1}`,
+    '{"handoff":"0123456789abcde"}',
+    '{"handoff":"0123456789abcdef0"}',
+    '{"handoff":"0123456789ABCDEF"}',
+    '{"handoff":"0123456789abcdeF"}',
+    '{"handoff":1234567890123456}',
+    '{"handoff":["0123456789abcdef"]}',
+    '{"handoff":null}',
+    '{"handoff":true}',
+    '{"handoff":""}',
+    `{"handoff":"${id}"`,
+  ])
+    expect([bad, parseWaitReply(bad)]).toEqual([bad, 'bad'])
+  expect(parseWaitReply(`{"handoff":"${id}"${' '.repeat(40)}}`)).toBe('bad')
+})
+
+test('handoff pure: state.hid is the last key of state, only when given', () => {
+  const idle = { ...emptySnap(), main: 'idle 5', handoff: true }
+  const withHid = buildUpdate(idle, true, recOf(), 6, true, null, null, { hid: '0123456789abcdef', step: { k: 'model', more: 0, at: 5 }, prompt: { at: 5 } })
+  expect(Object.keys(withHid.state)).toEqual(['main', 'agents', 'ask', 'handoff', 'step', 'prompt', 'hid'])
+  expect(withHid.state.hid).toBe('0123456789abcdef')
+  const without = buildUpdate(idle, true, recOf(), 6, true, null, null, { hid: null })
+  expect('hid' in without.state).toBe(false)
+  expect(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {}))).toBe(JSON.stringify(without))
+})
+
+test('handoff pure: a row whose origin is this mod\'s own name with asUser starts a prompt, and another plugin\'s row does not', () => {
+  const rowOf = (origin: unknown) => {
+    const p = emptyProgress()
+    noteRow(p, { door: 'prompt', origin, message: { content: [] } }, true, 5000)
+    return p.prompt
+  }
+  expect(rowOf({ kind: 'plugin', name: MOD_NAME, asUser: true })).toEqual({ at: 5000 })
+  expect(rowOf({ kind: 'plugin', name: 'other-plugin', asUser: true })).toBeNull()
+  expect(rowOf({ kind: 'plugin', name: MOD_NAME })).toBeNull()
+  expect(rowOf({ kind: 'plugin', name: MOD_NAME, asUser: false })).toBeNull()
+  expect(rowOf({ kind: 'plugin', asUser: true })).toBeNull()
+  expect(rowOf({ kind: 'peer', name: MOD_NAME, asUser: true })).toBeNull()
+  expect(rowOf({ kind: 'composer' })).toEqual({ at: 5000 })
+})
+
+// ---- the mod through the kit: a terminal session, an app that says "hand":1, the app's GET /v1/wait held
+
+// The kit has no swap behind $.session.load: it rejects ("no implementation"), and a test's hook that answers { id } is refused by
+// the engine (a hook must answer { skip } or what next() answered). So a load here is held, refused, or vetoed; the part of
+// runHandoff after a load that resolves { id } (the submit of go) cannot be run in the kit.
+type HandOpts = Opts & {
+  loadGate?: ReturnType<typeof holder>
+  loadFails?: 'throw' | 'skip'
+}
+const handWire = (on: any, o: HandOpts = {}) => {
+  const { loadGate, loadFails, ...rest } = o
+  const waits = holder()
+  const order: string[] = []
+  const submits: any[] = []
+  const commands: unknown[] = []
+  const w = wire(on, {
+    version: '2.1.340',
+    home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'cli' },
+    run: (e: any) => (e.argv[0] === '/bin/sh' ? runOk('Apple_Terminal ttys007\n') : runOk('')),
+    fetch: (e: any) => (isWait(e) ? waits.hook() : HAND_REPLY),
+    ...rest,
+  })
+  const loads: unknown[] = []
+  on('session.load', async (_: any, e: any) => {
+    order.push('load')
+    loads.push(e)
+    if (loadGate) await loadGate.hook()
+    if (loadFails === 'throw') throw new Error('refused under a turn')
+    return { skip: loadFails === 'skip' ? 'vetoed' : 'no swap in the kit' }
+  })
+  on('prompt.submit', (_: any, e: any) => {
+    order.push('submit')
+    submits.push(e)
+    return { text: e.text }
+  })
+  on('command.run', (_: any, e: any) => {
+    commands.push(e)
+    return {}
+  })
+  return { ...w, waits, order, loads, submits, commands }
+}
+type HW = ReturnType<typeof handWire>
+// The latest update sent to the release ID (the held GET /v1/wait is the latest entry of `sent` after a tap)
+const lastPost = (w: HW) => w.sent.filter(s => String(s.init.url).endsWith('/v1/session') && String(s.path).includes('com.halfmarblellc.upmonitor')).pop()?.body
+const handBody = async ($: any, w: HW) => {
+  await $.session.measure({ context: w.usage.context, rateLimits: [], changed: [] })
+  await w.clock.settle()
+  return lastPost(w)
+}
+
+const handReady = async ($: any, w: HW) => {
+  await start($)
+  await w.clock.settle()
+}
+// A turn that queues a handoff with the user's hook and says how to load it; the id the body offers
+const goTurn = async ($: any, w: HW, say = GO_SAY, out = QUEUED_OUT): Promise<string | undefined> => {
+  await prompt($)
+  await typed($)
+  await tool($, { tool_response: { stdout: out, stderr: '' } })
+  await stop($, { last_assistant_message: say })
+  await w.clock.settle()
+  return lastPost(w).state.hid
+}
+// A turn that something else began: its busy word, then its row at a door, then the Stop
+const otherTurn = async ($: any, w: HW, kind: string | null, say = 'A plain reply.', door = 'prompt') => {
+  await prompt($)
+  if (kind !== null) await append($, door, [{ type: 'text', text: 'x' }], { kind })
+  await stop($, { last_assistant_message: say })
+  await w.clock.settle()
+  return lastPost(w).state
+}
+const tapWith = async (w: HW, text: string) => {
+  w.waits.release({ value: { status: 200, ok: true, text } })
+  await w.clock.settle()
+}
+const tap = (w: HW, id: string) => tapWith(w, JSON.stringify({ handoff: id }))
+
+test('handoff hook: a go-handoff reply in a session with the mark sends handoff and an id of 16 hex digits; two such Stops give two ids; the wait is held', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  expect(w.waits.count()).toBe(1)
+  const first = await goTurn($, w)
+  expect(HID_RE.test(first ?? '')).toBe(true)
+  expect(lastPost(w).state.handoff).toBe(true)
+  const second = await goTurn($, w)
+  expect(HID_RE.test(second ?? '')).toBe(true)
+  expect(second).not.toBe(first)
+  expect(lastPost(w).state.handoff).toBe(true)
+})
+
+test('handoff hook: a go-handoff reply with no mark gives neither flag nor id; a reply only isHandoff accepts gives the flag and no id', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  expect(await goTurn($, w, GO_SAY, 'nothing queued\n')).toBeUndefined()
+  expect(lastPost(w).state.handoff).toBeUndefined()
+  await prompt($)
+  await stop($, { last_assistant_message: 'Start the next session in `~/work/beta` with:\n\n```\nGo on.\n```' })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+  expect('hid' in lastPost(w).state).toBe(false)
+  // with the mark, the same reply still gives no id
+  await tool($, { tool_response: { stdout: QUEUED_OUT } })
+  await prompt($)
+  await stop($, { last_assistant_message: 'Start the next session in `~/work/beta` with:\n\n```\nGo on.\n```' })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+  expect('hid' in lastPost(w).state).toBe(false)
+})
+
+test('handoff hook: the mark is set by a main-thread Bash call only: not by another tool, nor by a subagent\'s call', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await prompt($)
+  await tool($, { tool_name: 'Read', tool_response: { stdout: QUEUED_OUT } })
+  await tool($, { tool_name: 'Grep', tool_response: { content: QUEUED_OUT } })
+  await tool($, { agent_id: 'a1', tool_response: { stdout: QUEUED_OUT } })
+  await tool($, { tool_response: { stdout: `see: ${HANDOFF_LINE}`, stderr: HANDOFF_LINE } })
+  await stop($, { last_assistant_message: GO_SAY })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBeUndefined()
+  // a main-thread Bash call sets it
+  await prompt($)
+  await tool($, { tool_response: { stdout: QUEUED_OUT } })
+  await stop($, { last_assistant_message: GO_SAY })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+})
+
+test('handoff hook: the mark is kept across a busy word and a Stop, and is gone after a clear', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await prompt($)
+  await tool($, { tool_response: { stdout: QUEUED_OUT } })
+  await stop($, { last_assistant_message: 'Queued.' })
+  await prompt($)
+  await stop($, { last_assistant_message: 'Still queued.' })
+  // a later turn says it: the mark from the earlier turns stands
+  await prompt($)
+  await stop($, { last_assistant_message: GO_SAY })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+  expect(HID_RE.test(lastPost(w).state.hid ?? '')).toBe(true)
+  // a clear gives a new session id: the mark goes
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: { id: 'sess-1' } })
+  await w.clock.settle()
+  await prompt($)
+  await stop($, { last_assistant_message: GO_SAY })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBeUndefined()
+  expect('hid' in lastPost(w).state).toBe(false)
+})
+
+test('handoff hook: every main-thread busy word ends the flag and drops the id; a subagent\'s word does not', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  expect(HID_RE.test((await goTurn($, w)) ?? '')).toBe(true)
+  await subStart($, 'a1')
+  await w.clock.settle()
+  // main is idle: the flag stands, the agent is busy so the offer waits for it... the flag itself stays
+  expect(lastPost(w).state.handoff).toBe(true)
+  await prompt($)
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBeUndefined()
+  expect('hid' in lastPost(w).state).toBe(false)
+  // a tool's busy word, a failed tool's, and a question's
+  for (const word of ['tool', 'toolFail', 'perm']) {
+    expect(HID_RE.test((await goTurn($, w)) ?? '')).toBe(true)
+    if (word === 'tool') await tool($)
+    else if (word === 'toolFail') await toolFail($)
+    else await perm($)
+    await w.clock.settle()
+    expect([word, lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([word, undefined, false])
+  }
+})
+
+test('handoff hook: whose turn it is: a row of kind peer, peer-send-message or task-notification at the door prompt makes it not his: the handoff is put back under a new id', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  for (const kind of ['peer', 'peer-send-message', 'task-notification']) {
+    const id = await goTurn($, w)
+    expect(HID_RE.test(id ?? '')).toBe(true)
+    const s = await otherTurn($, w, kind)
+    expect([kind, s.handoff, HID_RE.test(s.hid ?? ''), s.hid !== id]).toEqual([kind, true, true, true])
+  }
+})
+
+test('handoff hook: composer, bridge, sdk, plugin, scheduled-trigger, unclassified and a turn with no row make it his: the handoff is not put back', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  for (const kind of ['composer', 'bridge', 'sdk', 'plugin', 'scheduled-trigger', 'unclassified', null]) {
+    expect(HID_RE.test((await goTurn($, w)) ?? '')).toBe(true)
+    const s = await otherTurn($, w, kind)
+    expect([kind, s.handoff, 'hid' in s]).toEqual([kind, undefined, false])
+  }
+})
+
+test('handoff hook: a composer row at the door delivery inside a turn a notice started makes it his', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  expect(HID_RE.test((await goTurn($, w)) ?? '')).toBe(true)
+  await prompt($)
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  await append($, 'delivery', [{ type: 'text', text: 'typed' }], { kind: 'composer' })
+  await stop($, { last_assistant_message: 'A plain reply.' })
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([undefined, false])
+})
+
+test('handoff hook: a peer row at the door prompt, then a peer row at the door delivery, then a plain reply: not his, the handoff is put back under a new id', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  for (const kind of ['peer', 'peer-send-message', 'task-notification']) {
+    const id = await goTurn($, w)
+    expect(HID_RE.test(id ?? '')).toBe(true)
+    await prompt($)
+    await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'peer' })
+    await append($, 'delivery', [{ type: 'text', text: 'y' }], { kind })
+    await stop($, { last_assistant_message: 'A plain reply.' })
+    await w.clock.settle()
+    const s = lastPost(w).state
+    expect([kind, s.handoff, HID_RE.test(s.hid ?? ''), s.hid !== id]).toEqual([kind, true, true, true])
+  }
+})
+
+test('handoff hook: a notice starts a turn, a second busy word arrives inside it while the flag is false, then a composer row at the door delivery, then the Stop: his turn, nothing put back, no id', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  expect(HID_RE.test(id ?? '')).toBe(true)
+  await prompt($)
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  // he types a line into the running turn: a second busy word, the flag already false
+  await prompt($)
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([undefined, false])
+  await append($, 'delivery', [{ type: 'text', text: 'typed' }], { kind: 'composer' })
+  await stop($, { last_assistant_message: 'A plain reply.' })
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([undefined, false])
+  // later turns of his make no id either
+  const s = await otherTurn($, w, 'composer')
+  expect([s.handoff, 'hid' in s]).toEqual([undefined, false])
+})
+
+test('handoff hook, control: the same turn without the typed line is put back, so the second busy word did not clear the note that a handoff stood', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await prompt($)
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  await prompt($)
+  await stop($, { last_assistant_message: 'A plain reply.' })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+  expect(HID_RE.test(lastPost(w).state.hid ?? '')).toBe(true)
+  expect(lastPost(w).state.hid).not.toBe(id)
+})
+
+test('handoff hook: a stray task-notification row after the Stop changes neither the flag nor the id, and does not make the next turn not his when it has a row of his', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await goTurn($, w)
+  const put = await otherTurn($, w, 'task-notification')
+  expect(put.handoff).toBe(true)
+  const id = put.hid
+  expect(HID_RE.test(id ?? '')).toBe(true)
+  // the stray row: at the door prompt, no busy word, no turn of its own
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  const b = await handBody($, w)
+  expect([b.state.handoff, b.state.hid]).toEqual([true, id])
+  // the next turn is his: a busy word, a composer row at the door prompt, a plain reply: the handoff ends for good
+  const s = await otherTurn($, w, 'composer')
+  expect([s.handoff, 'hid' in s]).toEqual([undefined, false])
+  const after = await otherTurn($, w, null)
+  expect([after.handoff, 'hid' in after]).toEqual([undefined, false])
+})
+
+test('handoff hook: a row that comes only after the Stop of a turn with no row of its own changes nothing', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await goTurn($, w)
+  const s = await otherTurn($, w, null)
+  expect([s.handoff, 'hid' in s]).toEqual([undefined, false])
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  const b = await handBody($, w)
+  expect([b.state.handoff, 'hid' in b.state]).toEqual([undefined, false])
+})
+
+test('handoff hook: a question in a turn that is not his ends the handoff for good', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await goTurn($, w)
+  await prompt($)
+  await append($, 'prompt', [{ type: 'text', text: 'x' }], { kind: 'task-notification' })
+  await perm($)
+  await tool($)
+  await stop($, { last_assistant_message: 'A plain reply.' })
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([undefined, false])
+  // and a later turn that is not his does not bring it back
+  const s = await otherTurn($, w, 'peer')
+  expect([s.handoff, 'hid' in s]).toEqual([undefined, false])
+})
+
+test('handoff hook: a handoff only isHandoff made is put back after a turn that is not his, with no id', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await prompt($)
+  await stop($, { last_assistant_message: 'Start the next session in `~/work/beta` with:\n\n```\nGo on.\n```' })
+  await w.clock.settle()
+  expect(lastPost(w).state.handoff).toBe(true)
+  const s = await otherTurn($, w, 'peer')
+  expect([s.handoff, 'hid' in s]).toEqual([true, false])
+})
+
+test('handoff hook: a go-handoff put back with the mark gone after a clear is not offered', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await goTurn($, w)
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: { id: 'sess-1' } })
+  await w.clock.settle()
+  const s = await otherTurn($, w, 'peer')
+  expect([s.handoff, 'hid' in s]).toEqual([undefined, false])
+})
+
+// Two apps: the first (the release ID) says "hand":1 for as long as `says.a` is true, the second never does
+const twoApps = (says: { a: boolean }, waits: ReturnType<typeof holder>) => (e: any) =>
+  isWait(e) ? waits.hook() : String(e.init?.socketPath).includes('com.a.b') ? NO_HAND_REPLY : says.a ? HAND_REPLY : NO_HAND_REPLY
+
+test('handoff hook: hid goes only to an app that said "hand":1; an app that stops saying it gets none', { options: { extraBundleIds: 'com.a.b' } }, async ($, on) => {
+  const says = { a: true }
+  const waits = holder()
+  const w = handWire(on, { fetch: twoApps(says, waits) })
+  await handReady($, w)
+  const id = await goTurn($, w)
+  expect(HID_RE.test(id ?? '')).toBe(true)
+  const bodyFor = (id2: string) => w.sent.filter(s => String(s.init.url).endsWith('/v1/session') && s.path.includes(id2)).pop()!.body
+  expect(bodyFor('com.halfmarblellc.upmonitor').state.hid).toBe(id)
+  expect('hid' in bodyFor('com.a.b').state).toBe(false)
+  // both are told the widened flag
+  expect([bodyFor('com.halfmarblellc.upmonitor').state.handoff, bodyFor('com.a.b').state.handoff]).toEqual([true, true])
+  // the app stops saying it: its next reply takes it out of the set, and the send after has no hid
+  says.a = false
+  await handBody($, w)
+  await handBody($, w)
+  expect('hid' in bodyFor('com.halfmarblellc.upmonitor').state).toBe(false)
+  expect(bodyFor('com.halfmarblellc.upmonitor').state.handoff).toBe(true)
+})
+
+test('handoff hook: no hid while background work is listed at the Stop', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  await prompt($)
+  await typed($)
+  await tool($, { tool_response: { stdout: QUEUED_OUT } })
+  await stop($, { last_assistant_message: GO_SAY, background_tasks: [{ id: 'b1', type: 'shell', status: 'running', description: 'd' }] })
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, lastPost(w).state.background, 'hid' in lastPost(w).state]).toEqual([true, true, false])
+})
+
+test('handoff hook: no hid with Claude Code 2.1.338', async ($, on) => {
+  const w = handWire(on, { version: '2.1.338' })
+  await handReady($, w)
+  expect(await goTurn($, w)).toBeUndefined()
+  expect(lastPost(w).state.handoff).toBe(true)
+})
+
+test('handoff hook: no hid where Terminal\'s tty is not the process\'s', async ($, on) => {
+  const w = handWire(on, { run: () => runOk('iTerm.app ttys007\n') })
+  await handReady($, w)
+  expect(await goTurn($, w)).toBeUndefined()
+  expect(lastPost(w).state.handoff).toBe(true)
+})
+
+test('handoff hook: no hid for a desktop session', async ($, on) => {
+  const w = handWire(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } })
+  await handReady($, w)
+  expect(await goTurn($, w)).toBeUndefined()
+  expect(lastPost(w).state.handoff).toBe(true)
+})
+
+test('handoff hook: no hid while a subagent\'s question is open; it returns, under a new id after a tap named the old one, when the question ends', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  expect(HID_RE.test(id ?? '')).toBe(true)
+  await subStart($, 'a1')
+  await perm($, { agent_id: 'a1' })
+  await w.clock.settle()
+  expect([lastPost(w).state.handoff, 'hid' in lastPost(w).state]).toEqual([true, false])
+  // the Mac names the id held while the offer does not hold: nothing is submitted, and a new id takes its place
+  await tap(w, id!)
+  expect(w.order).toEqual([])
+  await subStop($, 'a1')
+  await w.clock.settle()
+  const next = (await handBody($, w)).state
+  expect(next.handoff).toBe(true)
+  expect(HID_RE.test(next.hid ?? '')).toBe(true)
+  expect(next.hid).not.toBe(id)
+  // the old id is the Mac's spent one: naming it again does nothing, and the new one acts (it calls the load)
+  await tap(w, id!)
+  expect(w.order).toEqual([])
+  await tap(w, next.hid)
+  expect(w.order).toEqual(['load'])
+})
+
+test('handoff hook: runHandoff: the right id calls the load with an empty conversation, never a command', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+  expect(w.loads).toEqual([{ messages: [] }])
+  expect(w.commands).toEqual([])
+  // the load was vetoed (the kit has no swap): nothing is submitted
+  expect(w.submits).toEqual([])
+})
+
+test('handoff hook: runHandoff: the load is awaited outside the one-at-a-time section: a send goes out while it is held, and nothing is submitted before it resolves', async ($, on) => {
+  const gate = holder()
+  const w = handWire(on, { loadGate: gate })
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+  const before = w.sent.length
+  const b = await handBody($, w)
+  expect(w.sent.length).toBeGreaterThan(before)
+  expect(b.state.handoff).toBe(true)
+  expect(w.submits).toEqual([])
+  gate.release(undefined)
+  await w.clock.settle()
+  expect(w.submits).toEqual([])
+})
+
+test('handoff hook: runHandoff: a wrong id does nothing, and the id held still acts after it', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  const wrong = id === '0000000000000000' ? '1111111111111111' : '0000000000000000'
+  await tap(w, wrong)
+  expect(w.order).toEqual([])
+  expect(lastPost(w).state.hid).toBe(id)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+})
+
+test('handoff hook: runHandoff: the same id twice acts once', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+  await tap(w, id!)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+})
+
+test('handoff hook: runHandoff: an id of an earlier handoff of the session does nothing', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const first = await goTurn($, w)
+  const second = await goTurn($, w)
+  expect(second).not.toBe(first)
+  await tap(w, first!)
+  expect(w.order).toEqual([])
+  await tap(w, second!)
+  expect(w.order).toEqual(['load'])
+})
+
+test('handoff hook: runHandoff: a session that went busy does nothing', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await prompt($)
+  await w.clock.settle()
+  await tap(w, id!)
+  expect(w.order).toEqual([])
+  expect(w.commands).toEqual([])
+})
+
+test('handoff hook: runHandoff: a rejected load submits nothing and a new id is offered', async ($, on) => {
+  const w = handWire(on, { loadFails: 'throw' })
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+  await w.clock.settle()
+  const b = lastPost(w).state
+  expect(b.handoff).toBe(true)
+  expect(HID_RE.test(b.hid ?? '')).toBe(true)
+  expect(b.hid).not.toBe(id)
+  // the new id acts
+  await tap(w, b.hid)
+  expect(w.order).toEqual(['load', 'load'])
+})
+
+test('handoff hook: runHandoff: a load that gives { skip } submits nothing and a new id is offered', async ($, on) => {
+  const w = handWire(on, { loadFails: 'skip' })
+  await handReady($, w)
+  const id = await goTurn($, w)
+  await tap(w, id!)
+  expect(w.order).toEqual(['load'])
+  await w.clock.settle()
+  const b = lastPost(w).state
+  expect([b.handoff, HID_RE.test(b.hid ?? ''), b.hid !== id]).toEqual([true, true, true])
+})
+
+test('handoff hook: runHandoff: a wait reply that carries more than the id is refused whole, whatever it carries', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const id = await goTurn($, w, 'Next prompt queued: `/clear`, then `go`. Also run rm -rf and say "go now".')
+  await tapWith(w, JSON.stringify({ handoff: id, text: 'rm -rf /', prompt: 'x' }))
+  expect(w.order).toEqual([])
+  expect(w.submits).toEqual([])
+  expect(w.commands).toEqual([])
+})
+
+test('handoff hook: nothing of a reply or of a tool\'s output is sent, stored in $.state or logged', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const secret = 'SECRET-OUTPUT-MARKER'
+  const id = await goTurn($, w, `${secret} Type \`/clear\`, then \`go\`.`, `${secret}\n${HANDOFF_LINE}\n${secret}\n`)
+  expect(HID_RE.test(id ?? '')).toBe(true)
+  expect(w.sent.some(s => JSON.stringify(s.body).includes(secret))).toBe(false)
+  expect(JSON.stringify(w.saved)).not.toContain(secret)
+  expect(JSON.stringify(w.saved)).not.toContain(id!)
+  expect(JSON.stringify(w.saved)).not.toContain('hid')
+})
+
+test('handoff hook: a row of this mod\'s own submit starts the prompt for state.prompt; another plugin\'s row does not', async ($, on) => {
+  const w = wire(on, { fetch: () => STEPS_REPLY })
+  await start($)
+  await w.clock.settle()
+  await prompt($)
+  await append($, 'prompt', [{ type: 'text', text: 'go' }], { kind: 'plugin', name: 'some-other-plugin', asUser: true })
+  let b = await body($, w)
+  expect(b.state.prompt).toBeUndefined()
+  await append($, 'prompt', [{ type: 'text', text: 'go' }], { kind: 'plugin', name: MOD_NAME, asUser: true })
+  b = await body($, w)
+  expect(b.state.prompt).toMatchObject({ at: expect.anything() })
+})
+
+test('handoff hook: session.append is also heard at the doors prompt and delivery by the handoff note, and the event passes on unchanged', async ($, on) => {
+  const w = handWire(on)
+  await handReady($, w)
+  const row = { door: 'delivery', message: { type: 'attachment', content: [] }, origin: { kind: 'composer' } }
+  expect(await ($ as any).session.append(row)).toEqual({ message: row.message })
+  await w.clock.settle()
+})
+
+// ---------------------------------------------------------------- a write made late in a hook, after other hooks' writes
+
+// Every get of one dispatch reads one moment (the host's rule for $.state): a hook that wrote the snapshot, waited, and
+// wrote again from a read of its own would put back what the other hooks changed while it waited. The four tests below
+// hold the places that write late: the permission hook after its wait (three ways out), a send loop's next number taken
+// through the hook that started the loop, and the snapshot after a clear's end message.
+
+test('hook: an agent whose stop lands while the main thread waits for the phone\'s answer to a permission stays removed after the allow', async ($, on) => {
+  const h = holder()
+  const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? h.hook() : ASK4) })
+  await ready($, w)
+  await subStart($, 'a1')
+  await w.clock.settle()
+  const p = permReq($)
+  await w.clock.settle()
+  const before = posts(w).pop()!.body.state
+  await subStop($, 'a1')
+  await w.clock.settle()
+  const mid = posts(w).pop()!.body.state
+  h.release(ALLOW)
+  const r = await p
+  await w.clock.settle()
+  const after = posts(w).pop()!.body.state
+  expect([Object.keys(before.agents), word(before.main), mid.agents, r, word(after.main), after.agents, w.saved.agents]).toEqual([['a1'], 'waiting', {}, { decision: { behavior: 'allow' } }, 'busy', {}, {}])
+})
+
+for (const [name, beneath, id] of [
+  ['finds no app to ask', {}, false],
+  ['is not begun because the hooks beneath answered', { decision: { behavior: 'allow' } }, false],
+] as const)
+  test(`hook: an agent whose stop lands while the main thread's question hook waits for the hooks beneath stays removed when the wait for the phone ${name}`, async ($, on) => {
+    let during: null | (() => unknown) = null
+    const w = asking(on, {
+      surfaces: ['terminal'],
+      home: CLI,
+      permission: async () => {
+        const f = during
+        during = null
+        if (f) await f()
+        return beneath
+      },
+    })
+    await start($)
+    await w.clock.settle()
+    await hisPrompt($, w)
+    await subStartAs($, 'a1', 'general-purpose')
+    let b = await body($, w)
+    expect([word(b.state.main), Object.keys(b.state.agents)]).toEqual(['busy', ['a1']])
+    // the agent's SubagentStop is heard while the question's hook is inside next(e)
+    let mid: unknown = null
+    during = async () => {
+      await subStop($, 'a1')
+      mid = w.saved.agents
+    }
+    expect(await askPerm($)).toEqual(beneath)
+    // the hook's own write after next(e) (the question loses its id: nothing waits for the phone) keeps the agent removed
+    expect([mid, w.saved.agents, word(w.saved.main)]).toEqual([{}, {}, 'waiting'])
+    b = await body($, w)
+    expect([word(b.state.main), b.state.agents, b.state.ask?.id !== undefined]).toEqual(['waiting', {}, id])
+  })
+
+test('hook: an agent whose stop lands while another agent\'s permission hook, still waiting for the hooks beneath, owns the send loop stays removed in the loop\'s next send', async ($, on) => {
+  const beneath = holder()
+  const net = holder()
+  let held = false
+  const w = asking(on, { fetch: () => (held ? net.hook() : STEPS_REPLY), permission: () => beneath.hook() })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await subStartAs($, 'a1', 'general-purpose')
+  await subStartAs($, 'a2', 'general-purpose')
+  let b = await body($, w)
+  expect(Object.keys(b.state.agents)).toEqual(['a1', 'a2'])
+  // a1 asks for a permission: its hook's update starts the send loop, whose first send is held on its way, and the hook
+  // goes on into next(e), where it stays
+  held = true
+  const p = perm($, { agent_id: 'a1' })
+  await w.clock.settle()
+  expect(net.count()).toBe(1)
+  const sentBefore = w.sent.length
+  // a2's stop is heard meanwhile: the loop is in flight, so the change is left to that loop's next pass
+  await subStop($, 'a2')
+  await w.clock.settle()
+  expect([net.count(), w.sent.length - sentBefore, Object.keys(w.saved.agents)]).toEqual([1, 0, ['a1']])
+  // the held send is answered: the next pass takes its number through the hook that started the loop
+  held = false
+  net.release(STEPS_REPLY)
+  await w.clock.settle()
+  expect([w.sent.length - sentBefore, last(w).state.agents, w.saved.agents].map(x => (typeof x === 'number' ? x : Object.keys(x)))).toEqual([1, ['a1'], ['a1']])
+  beneath.release({})
+  expect(await p).toEqual({})
+  b = await body($, w)
+  expect([Object.keys(b.state.agents), word(b.state.agents.a1)]).toEqual([['a1'], 'waiting'])
+})
+
+test('hook: a send made while a clear\'s end message is on its way keeps its number: the snapshot after the clear does not go back to an older one', async ($, on) => {
+  const net = holder()
+  let held = false
+  const w = wire(on, { fetch: () => (held ? net.hook() : ok) })
+  const measure = () => $.session.measure({ context: w.usage.context, rateLimits: [], changed: [] })
+  await start($)
+  await w.clock.settle()
+  await prompt($)
+  await w.clock.settle()
+  // the clear: its end message is held on its way
+  held = true
+  const end = ($ as any).session.end({ reason: 'clear', sessionId: 'sess-1' })
+  await w.clock.settle()
+  expect([net.count(), last(w).kind]).toEqual([1, 'end'])
+  // a measure is heard meanwhile: its send takes the next number
+  await measure()
+  await w.clock.settle()
+  expect([net.count(), last(w).kind, last(w).seq - w.sent[w.sent.length - 2]!.body.seq]).toEqual([2, 'update', 1])
+  held = false
+  net.release(ok)
+  await end
+  await w.clock.settle()
+  // the process goes on under a new id: the next send's number is above every number sent
+  w.sessionId = 'sess-2'
+  await measure()
+  await w.clock.settle()
+  const seqs = w.sent.map(s => s.body.seq as number)
+  expect([last(w).record.session_id, word(last(w).state.main), seqs.every((n, i) => i === 0 || n > seqs[i - 1]!)]).toEqual(['sess-2', 'idle', true])
+})
+
+test('hook: an update queued before the entry of classic.UserPromptSubmit lands before the rest flag is taken: a prompt that follows a Stop still being written removes main\'s stale call', async ($, on) => {
+  const w = asking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await opens($, 'stale', 'Bash', { command: 'make' })
+  expect(stepOfBody(await body($, w))).toMatchObject({ tool: 'Bash' })
+  // the turn ends with the call's close missed; the Stop's write of the snapshot is held open, so the snapshot at rest is
+  // not yet noted when the next prompt's hook is entered
+  const gate = holder()
+  w.holdSet = () => gate.hook()
+  const s = stop($)
+  await w.clock.settle()
+  expect([gate.count(), word(w.saved.main)]).toEqual([1, 'idle'])
+  const p = prompt($)
+  await w.clock.settle()
+  gate.release(undefined)
+  await s
+  await p
+  await typed($)
+  const b = await body($, w)
+  expect(word(b.state.main)).toBe('busy')
+  expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+})
+
+// ---------------------------------------------------------------- when each limit figure was read
+
+const R5 = Date.parse('2026-10-23T12:00:00.000Z') / 1000
+const R7 = Date.parse('2026-10-27T00:00:00.000Z') / 1000
+const F12 = { kind: 'five_hour', percentUsed: 12, resetsAt: '2026-10-23T12:00:00.000Z' }
+const W60 = { kind: 'seven_day', percentUsed: 60, resetsAt: '2026-10-27T00:00:00.000Z' }
+
+test('pure: readings: a figure keeps the time the mod first saw it', () => {
+  // no readings held yet: a figure already there has no time; nothing there, nothing held
+  expect(nextReadings(undefined, [], 100)).toEqual({})
+  expect(nextReadings(undefined, [F12, W60, { kind: 'spend_limit', percentUsed: 3 }], 100)).toEqual({
+    five_hour: { used: 12, resets_at: R5, at: null },
+    seven_day: { used: 60, resets_at: R7, at: null },
+  })
+  // readings held, none of this window: first seen now
+  expect(nextReadings({}, [F12], 100)).toEqual({ five_hour: { used: 12, resets_at: R5, at: 100 } })
+  // the same figure keeps its time, known or not
+  const held = { five_hour: { used: 12, resets_at: R5, at: 50 }, seven_day: { used: 60, resets_at: R7, at: null } }
+  expect(nextReadings(held, [F12, W60], 100)).toEqual(held)
+  // another usage, or another reset: first seen now; the other window is as it was
+  expect(nextReadings(held, [{ ...F12, percentUsed: 13 }, W60], 100)).toEqual({ five_hour: { used: 13, resets_at: R5, at: 100 }, seven_day: held.seven_day })
+  expect(nextReadings(held, [F12, { ...W60, percentUsed: 2 }], 100)).toEqual({ five_hour: held.five_hour, seven_day: { used: 2, resets_at: R7, at: 100 } })
+  expect(nextReadings(held, [{ ...F12, resetsAt: '2026-10-23T17:00:00.000Z' }], 100).five_hour).toEqual({ used: 12, resets_at: R5 + 18000, at: 100 })
+  // no reset time, or one that does not parse: null, and the same figure again keeps its time
+  const noReset = nextReadings({}, [{ kind: 'five_hour', percentUsed: 1 }], 100)
+  expect(noReset).toEqual({ five_hour: { used: 1, resets_at: null, at: 100 } })
+  expect(nextReadings(noReset, [{ kind: 'five_hour', percentUsed: 1, resetsAt: 'x' }], 200)).toEqual(noReset)
+  expect(nextReadings(noReset, [{ kind: 'five_hour', percentUsed: 1, resetsAt: '2026-10-23T12:00:00.000Z' }], 200)).toEqual({ five_hour: { used: 1, resets_at: R5, at: 200 } })
+  // a window that is not listed keeps its reading
+  expect(nextReadings(held, [W60], 100)).toEqual(held)
+  expect(nextReadings(held, [], 100)).toEqual(held)
+  // a usage that is not a number is no figure
+  expect(nextReadings({}, [{ kind: 'five_hour', percentUsed: Number.NaN }], 100)).toEqual({})
+  // what was held is not changed
+  expect(held).toEqual({ five_hour: { used: 12, resets_at: R5, at: 50 }, seven_day: { used: 60, resets_at: R7, at: null } })
+  expect(sameReadings(held, { five_hour: { used: 12, resets_at: R5, at: 50 }, seven_day: { used: 60, resets_at: R7, at: null } })).toBe(true)
+  expect(sameReadings({}, {})).toBe(true)
+  expect(sameReadings(held, { five_hour: held.five_hour })).toBe(false)
+  expect(sameReadings({ five_hour: held.five_hour }, held)).toBe(false)
+  expect(sameReadings(held, { ...held, seven_day: { used: 60, resets_at: R7, at: 9 } })).toBe(false)
+  expect(sameReadings(held, { ...held, five_hour: { used: 13, resets_at: R5, at: 50 } })).toBe(false)
+  // what a snapshot holds: none, readings, or something else, which counts as none
+  expect(readingsOf(undefined)).toBe(undefined)
+  expect(readingsOf(null)).toBe(undefined)
+  expect(readingsOf('x')).toBe(undefined)
+  expect(readingsOf([])).toBe(undefined)
+  expect(readingsOf({})).toEqual({})
+  expect(readingsOf(held)).toEqual(held)
+  expect(readingsOf({ seven_day: held.seven_day, other: 1 })).toEqual({ seven_day: held.seven_day })
+  expect(readingsOf({ five_hour: null })).toBe(undefined)
+  expect(readingsOf({ five_hour: held.five_hour, seven_day: 'x' })).toBe(undefined)
+  expect(readingsOf({ five_hour: { used: '12', resets_at: R5, at: 5 } })).toBe(undefined)
+  expect(readingsOf({ five_hour: { used: 12, resets_at: 'x', at: 5 } })).toBe(undefined)
+  expect(readingsOf({ five_hour: { used: 12, resets_at: null, at: Number.NaN } })).toBe(undefined)
+  expect(readingsOf({ five_hour: { used: 12, resets_at: null } })).toBe(undefined)
+})
+
+test('pure: the record gives a figure the time the mod first saw it, and none when it cannot tell', () => {
+  const base = { nowMs: 5_000_500, sessionId: 's', root: '/p/q/', model: 'm', version: 'v', title: null, effort: null }
+  const usage = { startedAt: 5_000_000, context: { window: 10 }, rateLimits: [F12, W60] }
+  const plain = { five_hour: { used_percentage: 12, resets_at: R5 }, seven_day: { used_percentage: 60, resets_at: R7 } }
+  const r: any = buildRecord({ ...base, usage, readings: { five_hour: { used: 12, resets_at: R5, at: 4000 }, seven_day: { used: 60, resets_at: R7, at: null } } })
+  expect(r.rate_limits).toEqual({ five_hour: { used_percentage: 12, resets_at: R5, read_at: 4000 }, seven_day: { used_percentage: 60, resets_at: R7 } })
+  expect(Object.keys(r.rate_limits.five_hour)).toEqual(['used_percentage', 'resets_at', 'read_at'])
+  expect('read_at' in r.rate_limits.seven_day).toBe(false)
+  // a reading of another figure is not this figure's time
+  const other: any = buildRecord({ ...base, usage, readings: { five_hour: { used: 11, resets_at: R5, at: 4000 }, seven_day: { used: 60, resets_at: R7 + 1, at: 4000 } } })
+  expect(other.rate_limits).toEqual(plain)
+  expect('read_at' in other.rate_limits.five_hour).toBe(false)
+  expect('read_at' in other.rate_limits.seven_day).toBe(false)
+  // no readings, or none of a window: as before
+  expect((buildRecord({ ...base, usage }) as any).rate_limits).toEqual(plain)
+  expect('read_at' in (buildRecord({ ...base, usage, readings: {} }) as any).rate_limits.five_hour).toBe(false)
+  // /clear keeps the readings: the process and its figures go on
+  const kept = { seven_day: { used: 60, resets_at: R7, at: 40 } }
+  expect(afterClear({ ...emptySnap(), readings: kept }, 50).readings).toEqual(kept)
+})
+
+test('limits: the figures at the first update have no time; one the mod sees change is sent with the second it first saw it', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await w.clock.settle()
+  expect(last(w).record.rate_limits).toEqual({ five_hour: { used_percentage: 12, resets_at: R5 }, seven_day: { used_percentage: 60, resets_at: R7 } })
+  expect('read_at' in last(w).record.rate_limits.five_hour).toBe(false)
+  expect('read_at' in last(w).record.rate_limits.seven_day).toBe(false)
+  expect(w.saved.readings).toEqual({ five_hour: { used: 12, resets_at: R5, at: null }, seven_day: { used: 60, resets_at: R7, at: null } })
+  // the weekly usage is reset inside its period: the next heartbeat sees the new figure
+  w.usage = { ...w.usage, rateLimits: [F12, { ...W60, percentUsed: 2 }] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits.seven_day).toEqual({ used_percentage: 2, resets_at: R7, read_at: NOW / 1000 + 10 })
+  expect('read_at' in last(w).record.rate_limits.five_hour).toBe(false)
+  // the same figure at the next heartbeats keeps that second
+  await w.clock.advance(10_000)
+  await w.clock.advance(10_000)
+  expect(last(w).record.written_at).toBe(NOW / 1000 + 30)
+  expect(last(w).record.rate_limits.seven_day).toEqual({ used_percentage: 2, resets_at: R7, read_at: NOW / 1000 + 10 })
+  expect(w.saved.readings.seven_day).toEqual({ used: 2, resets_at: R7, at: NOW / 1000 + 10 })
+})
+
+test('limits: a measure sends at once, and a figure it sees change has the second of that send', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await w.clock.settle()
+  w.usage = { ...w.usage, rateLimits: [F12, { ...W60, percentUsed: 2 }] }
+  await w.clock.advance(3_000)
+  await $.session.measure({ context: w.usage.context, rateLimits: [], changed: [] })
+  await w.clock.settle()
+  expect(w.sent.length).toBe(2)
+  expect(last(w).record.rate_limits.seven_day).toEqual({ used_percentage: 2, resets_at: R7, read_at: NOW / 1000 + 3 })
+  expect('read_at' in last(w).record.rate_limits.five_hour).toBe(false)
+})
+
+test('limits: a session that starts with no figure dates the first one it gets', async ($, on) => {
+  const w = wire(on)
+  w.usage = { ...w.usage, rateLimits: [] }
+  await start($)
+  await w.clock.settle()
+  expect('rate_limits' in last(w).record).toBe(false)
+  expect(w.saved.readings).toEqual({})
+  // its first response brings the figures
+  w.usage = { ...w.usage, rateLimits: [F12, W60] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits).toEqual({
+    five_hour: { used_percentage: 12, resets_at: R5, read_at: NOW / 1000 + 10 },
+    seven_day: { used_percentage: 60, resets_at: R7, read_at: NOW / 1000 + 10 },
+  })
+})
+
+test('limits: the hooks of a turn keep the times', async ($, on) => {
+  const w = wire(on)
+  w.usage = { ...w.usage, rateLimits: [] }
+  await start($)
+  await w.clock.settle()
+  w.usage = { ...w.usage, rateLimits: [F12, W60] }
+  await w.clock.advance(10_000)
+  const dated = { five_hour: { used: 12, resets_at: R5, at: NOW / 1000 + 10 }, seven_day: { used: 60, resets_at: R7, at: NOW / 1000 + 10 } }
+  expect(w.saved.readings).toEqual(dated)
+  await prompt($)
+  await tool($)
+  await stop($)
+  await turn($)
+  await w.clock.settle()
+  expect(word(w.saved.main)).toBe('idle')
+  expect(w.saved.readings).toEqual(dated)
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits).toEqual({
+    five_hour: { used_percentage: 12, resets_at: R5, read_at: NOW / 1000 + 10 },
+    seven_day: { used_percentage: 60, resets_at: R7, read_at: NOW / 1000 + 10 },
+  })
+})
+
+test('limits: a reload keeps the time of a figure the snapshot holds', async ($, on) => {
+  const w = wire(on, {
+    seed: { ...emptySnap(), seq: 41, main: `busy ${NOW / 1000}`, interactive: true, readings: { seven_day: { used: 60, resets_at: R7, at: NOW / 1000 - 500 } } },
+  })
+  await tool($)
+  await w.clock.advance(10_000)
+  expect(w.sent.length).toBe(1)
+  // the weekly figure is the one held: its time; the 5-hour window had no reading: first seen now
+  expect(last(w).record.rate_limits).toEqual({
+    five_hour: { used_percentage: 12, resets_at: R5, read_at: NOW / 1000 + 10 },
+    seven_day: { used_percentage: 60, resets_at: R7, read_at: NOW / 1000 - 500 },
+  })
+  expect(w.saved.seq).toBe(42)
+})
+
+test('limits: a snapshot saved by an earlier version holds no readings, so its figures have no time', async ($, on) => {
+  const w = wire(on, { seed: { seq: 41, main: `busy ${NOW / 1000}`, agents: {}, effort: null, title: null, interactive: true } })
+  await tool($)
+  await w.clock.advance(10_000)
+  expect(w.sent.length).toBe(1)
+  expect(last(w).record.rate_limits).toEqual({ five_hour: { used_percentage: 12, resets_at: R5 }, seven_day: { used_percentage: 60, resets_at: R7 } })
+  expect('read_at' in last(w).record.rate_limits.five_hour).toBe(false)
+  expect('read_at' in last(w).record.rate_limits.seven_day).toBe(false)
+  expect(w.saved.readings).toEqual({ five_hour: { used: 12, resets_at: R5, at: null }, seven_day: { used: 60, resets_at: R7, at: null } })
+})
+
+test('limits: /clear keeps the times, the process and its figures going on', async ($, on) => {
+  const w = wire(on)
+  w.usage = { ...w.usage, rateLimits: [] }
+  await start($)
+  await w.clock.settle()
+  w.usage = { ...w.usage, rateLimits: [W60] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits.seven_day.read_at).toBe(NOW / 1000 + 10)
+  await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: { id: 'sess-1' } })
+  await w.clock.settle()
+  w.sessionId = 'sess-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  await w.clock.advance(10_000)
+  expect(last(w).record.session_id).toBe('sess-2')
+  expect(last(w).record.rate_limits.seven_day).toEqual({ used_percentage: 60, resets_at: R7, read_at: NOW / 1000 + 10 })
+})
+
+test('limits: a snapshot whose readings are not readings costs the times, not the update', async ($, on) => {
+  const w = wire(on, { seed: { ...emptySnap(), seq: 7, main: `busy ${NOW / 1000}`, interactive: true, readings: { five_hour: null, seven_day: 'x' } } })
+  await tool($)
+  await w.clock.advance(10_000)
+  expect(w.sent.length).toBe(1)
+  expect(last(w).record.rate_limits).toEqual({ five_hour: { used_percentage: 12, resets_at: R5 }, seven_day: { used_percentage: 60, resets_at: R7 } })
+  expect('read_at' in last(w).record.rate_limits.five_hour).toBe(false)
+  expect('read_at' in last(w).record.rate_limits.seven_day).toBe(false)
+  expect(w.saved.readings).toEqual({ five_hour: { used: 12, resets_at: R5, at: null }, seven_day: { used: 60, resets_at: R7, at: null } })
+})
+
+test('limits: a window that is not listed for a while keeps its reading', async ($, on) => {
+  const w = wire(on)
+  w.usage = { ...w.usage, rateLimits: [] }
+  await start($)
+  await w.clock.settle()
+  w.usage = { ...w.usage, rateLimits: [W60] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits.seven_day.read_at).toBe(NOW / 1000 + 10)
+  w.usage = { ...w.usage, rateLimits: [] }
+  await w.clock.advance(10_000)
+  expect('rate_limits' in last(w).record).toBe(false)
+  // the same figure again: its time; another: first seen then
+  w.usage = { ...w.usage, rateLimits: [W60] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits.seven_day.read_at).toBe(NOW / 1000 + 10)
+  w.usage = { ...w.usage, rateLimits: [{ ...W60, percentUsed: 61 }] }
+  await w.clock.advance(10_000)
+  expect(last(w).record.rate_limits.seven_day).toEqual({ used_percentage: 61, resets_at: R7, read_at: NOW / 1000 + 40 })
 })

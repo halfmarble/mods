@@ -1,10 +1,10 @@
 // The pure part of usage-feed: events to a session's state, and state plus usage to the message the sender posts.
 // Nothing here calls the engine, so claude plugin test checks it by plain calls.
-import type { UsageFeedSnap } from '../types'
+import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.8.0'
+export const MOD_VERSION = '1.12.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -21,6 +21,10 @@ export const TABS_TABS_MAX = 48
 // n and f are cut to this many UTF-16 code units (JavaScript's string length)
 export const TAB_TEXT_MAX = 80
 export const ASK_TEXT_MAX_BYTES = 64
+// The longest reply to a POST /v1/session that parseReply reads (64 until 1.10.0). Every update says it, as "reply_max", so
+// that an app writes a longer reply (one with "steps") only to a mod that reads it; the replies to GET /v1/wait and
+// GET /v1/answer/<id> stay at ASK_TEXT_MAX_BYTES.
+export const REPLY_MAX_BYTES = 128
 // Waiting for a click on this session's row in devTopBars' panel: the app holds a GET up to 25 s, so the fetch is raced
 // against a little more; selecting the session's Terminal tab, and the one read of its tty
 export const WAIT_RACE_MS = 28000
@@ -54,6 +58,24 @@ export const ASK_AGENTS_MAX = 8
 export const CC_MIN_ANSWER_VERSION = '2.1.337'
 export const ANSWER_FETCH_TIMEOUT_MS = 30000
 export const ANSWER_WAIT_MAX_MS = 7200000
+// A handoff started from the phone: the oldest Claude Code measured to take the mod's own clear and `go`; the one word the
+// mod ever submits (a constant: nothing from the app, the network or a reply is submitted); the one line of a Bash call's
+// output that says a handoff was queued for this terminal; and the name the mod's own rows carry as their origin
+export const CC_MIN_HANDOFF_VERSION = '2.1.339'
+export const HANDOFF_GO_TEXT = 'go'
+export const HANDOFF_LINE = 'To load it in this terminal: `/clear`, then `go`.'
+export const MOD_NAME = 'usage-feed'
+// Allowing or denying a tool from the phone (a permit). The tools whose requests may be answered there: those measured to
+// take a PermissionRequest hook's allow and deny, and whose input is all that an Allow approves. A tool not listed is
+// never answerable; the two named in PERMIT_NEVER are never answerable whatever the list holds (their dialog is the call
+// itself, and their input does not hold what an Allow would approve).
+export const PERMIT_TOOLS: readonly string[] = ['Bash', 'Write', 'Edit']
+export const PERMIT_NEVER: readonly string[] = ['ExitPlanMode', 'EnterPlanMode']
+// A permit's text is at most this many UTF-16 units and is never cut: a longer one is not answerable. Its folder likewise.
+export const PERMIT_TEXT_MAX = 2000
+export const PERMIT_CWD_MAX = 300
+// What the session is told when the phone denies
+export const PERMIT_DENY_MESSAGE = 'Denied from the phone. Do not do this another way; if it is needed, say so.'
 // Claude Code's status marks in a tab title, each followed by a space
 export const TAB_MARKS = ['\u2733', '\u25d0', '\u25d1']
 // Each window's tab titles joined by the unit separator, one window to a line; a window with no tab group (one tab)
@@ -251,6 +273,131 @@ export const isHandoff = (text: unknown): boolean => {
   return false
 }
 
+// ---------------------------------------------------------------- a handoff started from the phone
+
+// `/clear`, then the word "then", then `go`, each bare or in backticks, a comma or "and" allowed before "then". `go` stands alone:
+// a code span that holds more than go (`go <task>`, `claude go`) is not it
+const CLEAR_THEN_GO = /(?<![\w/])(?:`\/clear`|\/clear)(?:\s*,)?(?:\s+and)?\s+then\s+(?:`go`|go(?![\w`/-]))/i
+// "not", a word ending in "n't", "no longer", "cannot", "never"
+const NEGATED = /\b(?:not|never|cannot)\b|\b\w+n['\u2019]t\b|\bno\s+longer\b/i
+
+// A reply that says how to load a queued handoff: one sentence, on one line, that holds `/clear`, then, `go` (CLEAR_THEN_GO)
+// and none of the negations (NEGATED). Two sentences or two lines are not one. The sentence alone makes no offer: the mark
+// (sawQueuedLine) must be set too. Only this yes or no is kept.
+export const isGoHandoff = (text: unknown): boolean => {
+  if (typeof text !== 'string') return false
+  for (const line of text.split('\n'))
+    for (const sentence of line.split(/(?<=[.!?;])\s+/)) if (CLEAR_THEN_GO.test(sentence) && !NEGATED.test(sentence)) return true
+  return false
+}
+
+// Whether the output of a Bash call holds, as a whole line (spaces at its ends allowed), the line the user's own hook prints
+// when this terminal's process has queued a handoff (HANDOFF_LINE). Only this yes or no is kept, never the output.
+export const sawQueuedLine = (output: unknown): boolean => typeof output === 'string' && output.split('\n').some(l => l.trim() === HANDOFF_LINE)
+
+// Whether a classic.PostToolUse event of the main thread is a Bash call whose stdout holds the line (sawQueuedLine)
+export const queuedMark = (e: unknown): boolean => {
+  if (typeof e !== 'object' || e === null) return false
+  const { tool_name, tool_response, agent_id } = e as { tool_name?: unknown; tool_response?: unknown; agent_id?: unknown }
+  if (typeof agent_id === 'string' && agent_id !== '') return false
+  if (tool_name !== 'Bash' || typeof tool_response !== 'object' || tool_response === null) return false
+  return sawQueuedLine((tool_response as { stdout?: unknown }).stdout)
+}
+
+// A handoff id: 16 lowercase hex digits, FNV-1a 64 of the session, the time, a per-process counter and the word handoff, as an
+// ask's id is made (askIdOf). Made at a Stop and never reused; kept in memory only.
+export const handoffIdOf = (p: { sessionId: string; nowS: number; counter: number }): string =>
+  fnv1a64([p.sessionId, String(p.nowS), String(p.counter), 'handoff'].join('\x1f'))
+
+// What the mod keeps of a session's handoffs, in module memory only (never in $.state, never sent or logged but the id, in the
+// one body that offers it): id the id held; queued the mark (the hook's line was seen); stood a note that a handoff stood
+// when a turn began, and whether it was a go-handoff; turn what the main thread's rows said since the last Stop (foreign:
+// another agent's or session's message or a task's notice began the turn; own: a row of any other kind); counter raised for
+// every id made; running whether a runHandoff is in progress
+export type Hand = {
+  id: string | null
+  queued: boolean
+  stood: { go: boolean } | null
+  turn: { foreign: boolean; own: boolean }
+  counter: number
+  running: boolean
+}
+export const emptyHand = (): Hand => ({ id: null, queued: false, stood: null, turn: { foreign: false, own: false }, counter: 0, running: false })
+
+// A clear or the session's end: everything goes but the counter (an id is never reused) and `running` (a handoff's own clear
+// ends the old session while runHandoff still runs)
+export const clearHand = (h: Hand): void => {
+  h.id = null
+  h.queued = false
+  h.stood = null
+  h.turn = { foreign: false, own: false }
+}
+
+// The origin kinds of a row at the door `prompt` that say another agent, session or task began the turn
+export const FOREIGN_KINDS: readonly string[] = ['peer', 'peer-send-message', 'task-notification']
+
+// A row of the main thread at the doors `prompt` and `delivery`: only the door, the kind and the agent id are read. A row of
+// one of FOREIGN_KINDS is foreign at `prompt` and is neither foreign nor his at `delivery` (a second notice or message delivered
+// into a turn a first one started); a row of any other kind, at either door, is his
+export const noteHandRow = (h: Hand, e: Row): void => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return
+  const kind = isObj(e.origin) ? e.origin.kind : undefined
+  if (typeof kind !== 'string') return
+  if (e.door !== 'prompt' && e.door !== 'delivery') return
+  if (FOREIGN_KINDS.includes(kind)) {
+    if (e.door === 'prompt') h.turn.foreign = true
+  } else h.turn.own = true
+}
+
+// A main-thread busy or waiting word, read before it clears the flag (handoff: whether the flag is true now). Every such word
+// drops the id. A busy word that finds the flag true notes that a handoff stood, and whether it was a go-handoff; one that finds
+// it false (a second word inside the turn) changes that note neither way. A question ends the note.
+export const noteHandWord = (h: Hand, word: Word, handoff: boolean): void => {
+  if (word === 'idle') return
+  if (word === 'busy' && handoff) h.stood = { go: h.id !== null }
+  if (word === 'waiting') h.stood = null
+  h.id = null
+}
+
+// The main thread's Stop: the flag's new value. A go-handoff reply (the mark set, isGoHandoff) sets it and makes a new id; a
+// reply only isHandoff accepts sets it with no id; any other reply leaves it false unless a handoff stood and the turn was not
+// his (foreign noted, own not), when it is put back, with a new id where it was a go-handoff and the mark is still set. The
+// note of the turn's rows and the note that a handoff stood end here.
+export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: number): boolean => {
+  const go = h.queued && isGoHandoff(text)
+  const notHis = h.turn.foreign && !h.turn.own
+  const stood = h.stood
+  h.turn = { foreign: false, own: false }
+  h.stood = null
+  h.id = null
+  const newId = (): string => handoffIdOf({ sessionId, nowS, counter: (h.counter += 1) })
+  if (go) {
+    h.id = newId()
+    return true
+  }
+  if (isHandoff(text)) return true
+  if (stood !== null && notHis) {
+    if (stood.go && h.queued) h.id = newId()
+    return true
+  }
+  return false
+}
+
+// Whether the id held may be offered: an id is held; the snapshot's flag is true; the main thread is idle; no background work;
+// no ask is open; the session is interactive, its surface terminal, Claude Code at least CC_MIN_HANDOFF_VERSION; and a wait loop
+// can run for it (its tty is Terminal's)
+export type OfferIn = { id: string | null; snap: UsageFeedSnap; asksOpen: boolean; interactive: boolean; surface: string | null; version: unknown; tty: boolean }
+export const handoffOffer = (p: OfferIn): boolean =>
+  p.id !== null &&
+  p.snap.handoff === true &&
+  wordOf(p.snap.main) === 'idle' &&
+  p.snap.background !== true &&
+  !p.asksOpen &&
+  p.interactive &&
+  p.surface === 'terminal' &&
+  versionAtLeast(p.version, CC_MIN_HANDOFF_VERSION) &&
+  p.tty
+
 // The agents a message carries: no busy one older than two hours, and the 64 with the latest epochs
 export const agentsToSend = (agents: Record<string, string>, nowS: number): Record<string, string> => {
   const live = Object.entries(agents).filter(([, line]) => !(wordOf(line) === 'busy' && nowS - epochOf(line) > AGENT_BUSY_MAX_AGE_S))
@@ -291,17 +438,74 @@ export type RecordIn = {
   model: string
   version: string
   usage: UsageIn
+  // when the mod first saw each limit figure (nextReadings); none given, no figure has a time
+  readings?: Readings
   title: string | null
   effort: string | null
 }
 
+const LIMIT_KINDS = ['five_hour', 'seven_day'] as const
+type LimitKind = (typeof LIMIT_KINDS)[number]
+const isLimitKind = (kind: string): kind is LimitKind => kind === 'five_hour' || kind === 'seven_day'
+
+// When a window resets, in epoch seconds; null when Claude Code gave no time, or one that does not parse
+const resetOf = (resetsAt: string | undefined): number | null => {
+  const at = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt)
+  return Number.isFinite(at) ? Math.floor(at / 1000) : null
+}
+
+const finiteOrNull = (v: unknown): v is number | null => v === null || (typeof v === 'number' && Number.isFinite(v))
+
+// The readings a snapshot holds; undefined when it holds none (saved by 1.11.0 or earlier, or not yet written) or holds
+// something that is not readings, so that a damaged snapshot costs the figures their times, never an update
+export const readingsOf = (value: unknown): Readings | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const out: Readings = {}
+  for (const [kind, r] of Object.entries(value)) {
+    if (!isLimitKind(kind) || r === undefined) continue
+    if (typeof r !== 'object' || r === null) return undefined
+    const { used, resets_at, at }: { used?: unknown; resets_at?: unknown; at?: unknown } = r
+    if (typeof used !== 'number' || !Number.isFinite(used) || !finiteOrNull(resets_at) || !finiteOrNull(at)) return undefined
+    out[kind] = { used, resets_at, at }
+  }
+  return out
+}
+
+// Each window's figure with the time the mod first saw it. Claude Code gives a figure no time of its own, so the mod
+// dates it: a figure (usage and reset) it holds keeps its time; another figure, or the first of a window it holds none
+// of, was first seen now. held undefined is a snapshot with no readings yet: a figure already there may be of any age,
+// so it gets no time (null), never now, and has none until it changes. A window that is not listed keeps its reading,
+// so the same figure back again keeps its time.
+export const nextReadings = (held: Readings | undefined, rateLimits: UsageIn['rateLimits'], nowS: number): Readings => {
+  const next: Readings = { ...held }
+  for (const l of rateLimits) {
+    if (!isLimitKind(l.kind) || !Number.isFinite(l.percentUsed)) continue
+    const resets_at = resetOf(l.resetsAt)
+    const was = next[l.kind]
+    if (was !== undefined && was.used === l.percentUsed && was.resets_at === resets_at) continue
+    next[l.kind] = { used: l.percentUsed, resets_at, at: held === undefined ? null : nowS }
+  }
+  return next
+}
+
+// Whether two sets of readings hold the same figures and times
+export const sameReadings = (a: Readings, b: Readings): boolean =>
+  LIMIT_KINDS.every(k => {
+    const x = a[k]
+    const y = b[k]
+    return x === y || (x !== undefined && y !== undefined && x.used === y.used && x.resets_at === y.resets_at && x.at === y.at)
+  })
+
 // the v1 record, in the fields the app reads
 export const buildRecord = (r: RecordIn) => {
-  const limits: Record<string, { used_percentage: number; resets_at: number | null }> = {}
+  const limits: Record<string, { used_percentage: number; resets_at: number | null; read_at?: number }> = {}
   for (const l of r.usage.rateLimits) {
-    if (l.kind !== 'five_hour' && l.kind !== 'seven_day') continue
-    const at = l.resetsAt === undefined ? Number.NaN : Date.parse(l.resetsAt)
-    limits[l.kind] = { used_percentage: l.percentUsed, resets_at: Number.isFinite(at) ? Math.floor(at / 1000) : null }
+    if (!isLimitKind(l.kind)) continue
+    const resets_at = resetOf(l.resetsAt)
+    // read_at: when the mod first saw this figure, sent only when it can tell and only for the figure it dated
+    const read = r.readings?.[l.kind]
+    const read_at = read !== undefined && read.used === l.percentUsed && read.resets_at === resets_at ? read.at : null
+    limits[l.kind] = { used_percentage: l.percentUsed, resets_at, ...(read_at !== null ? { read_at } : {}) }
   }
   return {
     v: WIRE_VERSION,
@@ -327,6 +531,10 @@ export const buildRecord = (r: RecordIn) => {
 // the outcome of the run that token started, kept in every update after it. extra.surface: where the session runs, sent
 // only when known. extra.asks: state.ask, the main thread's ask or null in every update, and state.agent_asks, only when
 // a subagent has one.
+// reply_max: the longest reply this mod reads (REPLY_MAX_BYTES), in every update. extra.step and extra.prompt: the session's
+// current step and the prompt's progress (progressOf), given by the caller only for an app whose reply said "steps", and last
+// in state, so that the keys before them keep their bytes. extra.hid: the id of the handoff on offer, given only for an app whose
+// reply said "hand", after the keys above.
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -335,12 +543,13 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
-  extra: { asks?: SentAsks; surface?: Surface | null } = {},
+  extra: { asks?: SentAsks; surface?: Surface | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
   seq: snap.seq,
   mod: MOD_VERSION,
+  reply_max: REPLY_MAX_BYTES,
   ...(readsTabs ? { reads_tabs: true as const } : {}),
   can_update: true as const,
   interactive,
@@ -353,6 +562,9 @@ export const buildUpdate = (
     ...(extra.asks !== undefined && Object.keys(extra.asks.agents).length > 0 ? { agent_asks: extra.asks.agents } : {}),
     ...(snap.handoff === true ? { handoff: true as const } : {}),
     ...(snap.background === true ? { background: true as const } : {}),
+    ...(extra.step != null ? { step: extra.step } : {}),
+    ...(extra.prompt != null ? { prompt: extra.prompt } : {}),
+    ...(extra.hid != null ? { hid: extra.hid } : {}),
   },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
@@ -363,10 +575,12 @@ export type Update = ReturnType<typeof buildUpdate>
 // What one app takes: how many UTF-16 units of a question and how many bytes of body. An app says it takes full text
 // with "asks":2 in its 200 reply (parseReply); until it does, and after any reply without it, it gets the legacy wire.
 // ids: the main thread's answerable question carries its id; an app says so with "asks":3
-export type AskWire = { questionMax: number; bodyMax: number; ids?: boolean }
+// permits: the main thread's answerable permission carries its text, folder and id; an app says so with "asks":4
+export type AskWire = { questionMax: number; bodyMax: number; ids?: boolean; permits?: boolean }
 export const WIRE_LEGACY: AskWire = { questionMax: ASK_QUESTION_LEGACY_MAX, bodyMax: BODY_MAX_BYTES_LEGACY }
 export const WIRE_FULL: AskWire = { questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL }
 export const WIRE_ANSWERS: AskWire = { questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL, ids: true }
+export const WIRE_PERMITS: AskWire = { questionMax: ASK_QUESTION_MAX, bodyMax: BODY_MAX_BYTES_FULL, ids: true, permits: true }
 
 // The ask with each question cut to max UTF-16 units; the same object when none is longer. cutText(cutText(s, 2000), 300)
 // is cutText(s, 300), so an ask kept at 2,000 and cut here is the ask cut at 300 when it was read.
@@ -402,14 +616,26 @@ const withoutAskId = (u: Update): Update => {
   return { ...u, state: { ...u.state, ask } }
 }
 
+// A permission with nothing but its tool's name: a permit's text, folder and id leave together, never one alone
+const bare = (a: Ask & { kind: 'permission' }): Ask => ({ kind: 'permission', tool: a.tool })
+const isPermit = (a: Ask | null | undefined): a is Ask & { kind: 'permission' } =>
+  a?.kind === 'permission' && (a.text !== undefined || a.cwd !== undefined || a.id !== undefined)
+
+// The update with the main thread's permission stripped to its tool's name; the same object when it carries no more
+const withoutPermit = (u: Update): Update => (isPermit(u.state.ask) ? { ...u, state: { ...u.state, ask: bare(u.state.ask) } } : u)
+
 // The text to post, cut to the wire's question length. Past its body limit, in this order: without tabs (counted by the
 // caller); the subagents' questions cut to 300 units; without the subagents' asks; the main thread's questions cut to one
 // length, the longest that fits (found by halving), none shorter than a cut ending in "…"; last, the main thread's question
-// sent with no questions. A permission's tool name stays.
+// sent with no questions. A permission's tool name stays; a permit's text is never cut: an app that has not said it takes
+// permits gets the tool's name only, and where the body is still over the limit without the subagents' asks, the text, the
+// folder and the id are dropped together.
 export const updateText = (u1: Update, wire: AskWire = WIRE_LEGACY): { text: string; droppedTabs: boolean } => {
   const fits = (t: string): boolean => utf8(t).length <= wire.bodyMax
   // An app that has not said it serves answers never sees an id (only the main thread's ask can carry one)
-  const u0 = wire.ids !== true && u1.state.ask?.kind === 'question' && u1.state.ask.id !== undefined ? withoutAskId(u1) : u1
+  const uq = wire.ids !== true && u1.state.ask?.kind === 'question' && u1.state.ask.id !== undefined ? withoutAskId(u1) : u1
+  // An app that has not said it takes permits never sees a permit's text, folder or id
+  const u0 = wire.permits !== true ? withoutPermit(uq) : uq
   const u = cutAsks(u0, wire.questionMax)
   const text = JSON.stringify(u)
   if (fits(text)) return { text, droppedTabs: false }
@@ -441,7 +667,7 @@ export const updateText = (u1: Update, wire: AskWire = WIRE_LEGACY): { text: str
       return { text: withCap(lo), droppedTabs }
     }
   }
-  const ask: Ask | null = state.ask?.kind === 'question' ? { kind: 'question', questions: [] } : state.ask
+  const ask: Ask | null = state.ask?.kind === 'question' ? { kind: 'question', questions: [] } : isPermit(state.ask) ? bare(state.ask) : state.ask
   return { text: JSON.stringify({ ...noAgentAsks, state: { ...state, ask } }), droppedTabs }
 }
 
@@ -454,10 +680,16 @@ export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => 
 
 export type AskQuestion = { question: string; options: string[]; multi: boolean }
 // A question (AskUserQuestion: its questions, their options' labels and whether each takes several answers; headers and
-// descriptions left out) or a permission (the tool's name only: no command and nothing else of the tool's input)
+// descriptions left out) or a permission (the tool's name only: no command and nothing else of the tool's input, unless it
+// is a permit, below)
 // id: 16 lowercase hex digits, on the main thread's answerable question only (askIdOf); sent only to an app that said it
 // serves answers (WIRE_ANSWERS)
-export type Ask = { kind: 'question'; questions: AskQuestion[]; id?: string } | { kind: 'permission'; tool: string }
+// A permit (the main thread's permission that the phone may allow or deny, permitOf) also carries text (what an Allow
+// approves, whole), cwd (the folder it runs in) and id, the three together or none; sent only to an app that said it
+// takes permits (WIRE_PERMITS)
+export type Ask =
+  | { kind: 'question'; questions: AskQuestion[]; id?: string }
+  | { kind: 'permission'; tool: string; text?: string; cwd?: string; id?: string }
 // The asks an update carries: the main thread's, and waiting subagents' by agentKey
 export type SentAsks = { main: Ask | null; agents: Record<string, Ask> }
 export type Surface = 'terminal' | 'desktop' | 'daemon'
@@ -563,6 +795,82 @@ export const answersFrom = (toolInput: unknown, pick: unknown): Record<string, s
     answers[q.question] = picked.join(', ')
   }
   return answers
+}
+
+// ---------------------------------------------------------------- allowing or denying a tool from the phone
+
+// A character that could make what is shown read differently from what runs: a control or format character, a line or
+// paragraph separator (general categories Cc, Cf, Zl, Zp), a lone surrogate half (Cs: it cannot be sent as it is), one
+// of bidi class R, AL or AN, a space other than the plain one, one of five characters that draw as a blank or as
+// nothing without being a space, the object replacement character, or a character Unicode marks as default-ignorable
+// (one a display shows as nothing). There is no property escape for a bidi class, so the
+// blocks Unicode reserves for right-to-left scripts are refused whole, a superset of the three classes: U+0590-08FF,
+// U+FB1D-FDFF, U+FE70-FEFF, U+10800-10FFF, U+1E800-1EFFF. A space other than the plain one is any character of general
+// category Zs but U+0020 (the no-break, narrow no-break and ideographic spaces, the en and em spaces and the like): on a
+// screen most of them read as a plain space, and a shell does not split a command at one. The five are refused by
+// number, since no category holds them alone: the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 (Lo) and the Braille
+// pattern blank U+2800 (So), which a screen draws as nothing or as a blank; a shell does not split a command at any of
+// them, and the letters and patterns beside them are not refused. The object replacement character U+FFFC (So) is
+// refused by number too: a screen can draw it exactly as a plain space, and a shell does not split a command at it.
+// Default_Ignorable_Code_Point is the property Unicode gives to the characters a display shows as nothing unless it
+// acts on them: the variation selectors (so an emoji that carries U+FE0F is refused), the combining grapheme joiner,
+// two Khmer vowel signs, the Mongolian free variation selectors, and the code points Unicode reserves for more of
+// them. The format characters and the four fillers that have the property are refused above already; the fillers stay
+// listed by number, so that they do not depend on the property's table. The set follows the Unicode tables of the
+// Claude Code that runs the mod; Unicode 17 gives it 4,174 code points in seventeen ranges. Other combining marks
+// (Mn, Mc, Me) are not refused as a class: one inside the right-to-left blocks above is refused with its block, as
+// before.
+const REFUSED = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}\u115f\u1160\u3164\uffa0\u2800\ufffc\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/u
+// Whether s holds a refused character; lines: newline and tab are allowed (a text), else they are refused too (a folder,
+// a tool's name). A text is tested piece by piece between its newlines and tabs, never with them taken out: two surrogate
+// halves with only newlines or tabs between them stay two lone halves
+export const hasRefused = (s: string, lines: boolean): boolean => (lines ? s.split(/[\n\t]/).some(piece => REFUSED.test(piece)) : REFUSED.test(s))
+
+// What an Allow of this request approves, whole, for the phone to show; null when the request is not answerable there.
+// Only a tool on PERMIT_TOOLS and not on PERMIT_NEVER, with an input that is an object with at least one key. A Bash
+// whose input has a string command and no key but command and description: the command, as it is (the description is the
+// model's own words and changes nothing that runs). Anything else: the whole input, JSON.stringify(input, null, 1). Null
+// when that text is empty, over PERMIT_TEXT_MAX units (it is never cut) or holds a refused character.
+export const permitText = (toolName: unknown, toolInput: unknown): string | null => {
+  if (typeof toolName !== 'string' || !PERMIT_TOOLS.includes(toolName) || PERMIT_NEVER.includes(toolName)) return null
+  if (!isObj(toolInput)) return null
+  const keys = Object.keys(toolInput)
+  if (keys.length === 0) return null
+  let text: unknown
+  if (toolName === 'Bash' && typeof toolInput.command === 'string' && keys.every(k => k === 'command' || k === 'description')) text = toolInput.command
+  else {
+    try {
+      text = JSON.stringify(toolInput, null, 1)
+    } catch {
+      return null
+    }
+  }
+  if (typeof text !== 'string' || text === '' || text.length > PERMIT_TEXT_MAX || hasRefused(text, true)) return null
+  return text
+}
+
+// The permit of a classic.PermissionRequest event, or null: its text (permitText) and the folder the tool runs in (the
+// event's cwd, 1 to PERMIT_CWD_MAX units, no refused character, newline or tab). The tool's name must be sent whole
+// (at most ASK_LABEL_MAX units) and hold no refused character, newline or tab. Only tool_name, tool_input and cwd are read.
+export type Permit = { text: string; cwd: string }
+export const permitOf = (e: unknown): Permit | null => {
+  if (!isObj(e)) return null
+  const { tool_name, tool_input, cwd } = e
+  const text = permitText(tool_name, tool_input)
+  if (text === null) return null
+  if (typeof tool_name !== 'string' || tool_name.length > ASK_LABEL_MAX || hasRefused(tool_name, false)) return null
+  if (typeof cwd !== 'string' || cwd.length < 1 || cwd.length > PERMIT_CWD_MAX || hasRefused(cwd, false)) return null
+  return { text, cwd }
+}
+
+// What a permit's id is made over, in the place askIdOf has a question's questions: the tool and its whole input. Also
+// what a PostToolUse is compared with, by value, to know that this request's tool has run (permitKey of both).
+export const permitKey = (toolName: unknown, toolInput: unknown): string => {
+  try {
+    return JSON.stringify([toolName, toolInput]) ?? ''
+  } catch {
+    return ''
+  }
 }
 
 // Whether the wait for one question, begun at startMs, has lasted ANSWER_WAIT_MAX_MS by nowMs
@@ -719,26 +1027,33 @@ export const tabsKey = (t: Tabs | null): string => (t === null ? '' : JSON.strin
 // The cadence after a read: slow after a refusal or a timeout until a read succeeds; an error leaves it as it was
 export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind === 'ok' ? false : o.kind === 'error' ? wasSlow : true)
 
-// An app's reply body: a JSON object, at most 64 bytes of text used. tabs: its "tabs" is true. update: its "update" is
+// An app's reply body: a JSON object, at most REPLY_MAX_BYTES (128) bytes of text used. tabs: its "tabs" is true. update: its "update" is
 // a token, 16 lowercase hex digits; any other value is no token.
 // wait: its "wait" is true, so a GET /v1/wait may follow.
 // asks: its "asks" is an integer of 2 or more, so the app takes a question of 2,000 units and a body of 64,000 bytes; an
 // absent "asks", and any other value (1, "2", 2.5, null), mean the app takes only what 1.6.0 sent.
 // answers: its "asks" is an integer of 3 or more: it also serves GET /v1/answer/<id> and takes the id of a question.
-export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean }
+// permits: its "asks" is an integer of 4 or more: it also takes a permit's text, folder and id, and serves its answer.
+// steps: its "steps" is an integer of 1 or more (it then wants state.step and state.prompt); present only when so, so that
+// every reply that does not say it parses as it did before 1.10.0. The limit is REPLY_MAX_BYTES, not ASK_TEXT_MAX_BYTES.
+// hand: its "hand" is an integer of 1 or more (it then takes state.hid and may answer a wait with a handoff); present only when so.
+export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; hand?: true }
 export const parseReply = (text: unknown): Reply => {
-  const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false }
-  if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return none
+  const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false, permits: false }
+  if (typeof text !== 'string' || utf8(text).length > REPLY_MAX_BYTES) return none
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return none
-    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown }
+    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; hand?: unknown }
     return {
       tabs: o.tabs === true,
       wait: o.wait === true,
       update: typeof o.update === 'string' && /^[0-9a-f]{16}$/.test(o.update) ? o.update : null,
       asks: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 2,
       answers: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 3,
+      permits: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 4,
+      ...(typeof o.steps === 'number' && Number.isInteger(o.steps) && o.steps >= 1 ? { steps: true as const } : {}),
+      ...(typeof o.hand === 'number' && Number.isInteger(o.hand) && o.hand >= 1 ? { hand: true as const } : {}),
     }
   } catch {
     return none
@@ -747,15 +1062,21 @@ export const parseReply = (text: unknown): Reply => {
 
 // ---------------------------------------------------------------- the click on a session's row
 
-// The answer to GET /v1/wait: {"select":true} after a click on this session's row, {} when the app's hold ran out; any
-// other text, or one over 64 bytes, is bad
-export const parseWaitReply = (text: unknown): 'select' | 'none' | 'bad' => {
+// The answer to GET /v1/wait: {"select":true} after a click on this session's row, {} when the app's hold ran out,
+// {"handoff":"<16 lowercase hex digits>"} (only that key) after a tap on this session's handoff button; any other text, or
+// one over 64 bytes, is bad
+export type WaitReply = 'select' | 'none' | 'bad' | { kind: 'handoff'; id: string }
+export const parseWaitReply = (text: unknown): WaitReply => {
   if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return 'bad'
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return 'bad'
     const keys = Object.keys(v)
     if (keys.length === 0) return 'none'
+    if (keys.length === 1 && keys[0] === 'handoff') {
+      const id = (v as { handoff?: unknown }).handoff
+      return typeof id === 'string' && /^[0-9a-f]{16}$/.test(id) ? { kind: 'handoff', id } : 'bad'
+    }
     return keys.length === 1 && (v as { select?: unknown }).select === true ? 'select' : 'bad'
   } catch {
     return 'bad'
@@ -764,8 +1085,9 @@ export const parseWaitReply = (text: unknown): 'select' | 'none' | 'bad' => {
 
 // The answer to GET /v1/answer/<id>, at most 64 bytes: {} when the app's hold ran out (none), {"gone":true} when the app
 // no longer takes an answer for that id (gone), {"pick":[[0],[1,2]]} (only that key: 1 to 4 lists of 1 to 4 whole numbers
-// from 0 to 3) for a pick, anything else bad. The longest pick, four lists of four, is 50 bytes.
-export type AnswerReply = { kind: 'none' } | { kind: 'gone' } | { kind: 'bad' } | { kind: 'pick'; pick: number[][] }
+// from 0 to 3) for a pick, {"allow":true} or {"allow":false} (only that key, a boolean) for a permit's answer, anything
+// else bad. The longest pick, four lists of four, is 50 bytes.
+export type AnswerReply = { kind: 'none' } | { kind: 'gone' } | { kind: 'bad' } | { kind: 'pick'; pick: number[][] } | { kind: 'permit'; allow: boolean }
 export const parseAnswerReply = (text: unknown): AnswerReply => {
   const bad: AnswerReply = { kind: 'bad' }
   if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return bad
@@ -776,6 +1098,7 @@ export const parseAnswerReply = (text: unknown): AnswerReply => {
     if (keys.length === 0) return { kind: 'none' }
     if (keys.length !== 1) return bad
     if (keys[0] === 'gone') return v.gone === true ? { kind: 'gone' } : bad
+    if (keys[0] === 'allow') return v.allow === true ? { kind: 'permit', allow: true } : v.allow === false ? { kind: 'permit', allow: false } : bad
     if (keys[0] !== 'pick') return bad
     const pick = v.pick
     if (!Array.isArray(pick) || pick.length < 1 || pick.length > ASK_QUESTIONS_MAX) return bad
@@ -865,3 +1188,394 @@ export const marketplaceFailure = (stdout: string, exitCode: number): string | n
 // not start
 export const updateRejectCode = (message: string, elapsedMs: number): 'timeout' | 'not_started' =>
   /time(d)?[ -]?out|still running after/i.test(message) || elapsedMs >= UPDATE_TIMEOUT_MS ? 'timeout' : 'not_started'
+
+// ---------------------------------------------------------------- the current step and the prompt's progress
+
+// What the mod keeps of the rows a session appends (session.append) to tell the phone what the session
+// does now (a call, an agent, thinking) and how long the user's prompt has run. Everything here is in the module's memory only:
+// never in $.state, a file or a log line. A call keeps its label (stepLabel) and nothing of its input.
+
+export const STEP_CALLS_MAX = 64
+export const STEP_AGENTS_MAX = 64
+export const STEP_MORE_MAX = 63
+export const STEP_DETAIL_MAX = 40
+// A prompt is dropped when work starts again after the session has been at rest for more than this
+export const REST_KEEP_MS = 60000
+// A stated percentage is looked for in this many lines of a reply's text block, and this many units of it, no more
+export const PERCENT_LINES_MAX = 200
+export const PERCENT_UNITS_MAX = 16000
+// The kinds of origin of a row at the door `prompt` that start a prompt: the user's own Enter, Remote Control, a host's turn
+export const PROMPT_KINDS: readonly string[] = ['composer', 'bridge', 'sdk']
+
+export type Call = { loop: string; tool: string; detail: string; at: number; n: number }
+export type Step = { k: 'tool' | 'agent' | 'model'; tool?: string; detail?: string; agent?: string; more: number; at: number }
+export type PromptOut = { at: number; pct?: number; pct_at?: number }
+export type Progress = {
+  // tool_use id to the call: loop '' for the main thread, else the agent's id; STEP_CALLS_MAX at most, the oldest dropped
+  calls: Map<string, Call>
+  // agent id to its type and when it started (ms); STEP_AGENTS_MAX at most
+  agents: Map<string, { type: string; at: number }>
+  // the user's prompt: when it came (ms), and the percentage the session last stated in it with when (ms)
+  prompt: { at: number; pct?: number; pctAt?: number } | null
+  // when the session last came to rest (ms), 0 while it is not known to be at rest
+  restSince: number
+  // when the main thread last had no call open (ms)
+  mainFree: number
+  // whether a row of origin kind composer has come at the door `prompt` on main since the session's start or last /clear
+  composerSeen: boolean
+  // whether "thinking" may be said: a main row has been seen at the door `prompt` or `response` since an app asked
+  known: boolean
+  // whether the session was at rest at the entry of the last classic.UserPromptSubmit hook; taken by the next prompt row
+  restAtEntry: boolean
+  serial: number
+}
+
+export const emptyProgress = (): Progress => ({
+  calls: new Map(),
+  agents: new Map(),
+  prompt: null,
+  restSince: 0,
+  mainFree: 0,
+  composerSeen: false,
+  known: false,
+  restAtEntry: false,
+  serial: 0,
+})
+
+// The name rule, a name: 1 to 32 units of [A-Za-z0-9_.-], else ''
+const STEP_NAME = /^[A-Za-z0-9_.-]{1,32}$/
+export const stepName = (v: unknown): string => (typeof v === 'string' && STEP_NAME.test(v) ? v : '')
+
+// The first-program rule, the first program of a command's first line, or null. Only the first line, at most 512 units, split at ASCII
+// white space (space, tab, CR, FF, VT); the words are examined in order and the rule ends with no word as soon as a word it
+// examines or skips holds a unit outside U+0021 to U+007E (a no-break space or any other non-ASCII space, a control
+// character, a lone half left by the 512 cut) or a quote, a backquote, a backslash, $, ( ) { or }: it never guesses where a
+// space a shell does not split at, or a quoted or substituted text, ends. Skipped, up to eight
+// times: a NAME=value word; `cd <one word>` (that word closing with ";" or the next word "&&" or ";"); `set ...` up to its
+// ";" or "&&"; one of command, env, exec, time, nohup, nice, caffeinate, sudo, with no word when what follows starts with "-".
+// The next word, a closing ";" dropped, gives no word when it holds a character outside [A-Za-z0-9._+-/~] (a redirect, a pipe,
+// "&&" or an address). Of it, what follows its last "/" is taken when it is 1 to 32 units of [A-Za-z0-9._+-],
+// does not start with "-" and is no shell keyword.
+const W_WORD = /^[A-Za-z0-9._+-]{1,32}$/
+const W_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/
+const W_WRAP: readonly string[] = ['command', 'env', 'time', 'nohup', 'exec', 'sudo', 'caffeinate', 'nice']
+const W_KEYWORDS: readonly string[] = [
+  'for', 'while', 'until', 'if', 'set', 'case', 'function', 'select', 'do', 'then', '{', '(', '[', '[[', '!', 'export',
+  'local', 'declare', 'typeset', 'unset', 'source', '.', 'eval', 'trap',
+]
+const W_PATHWORD = /^[A-Za-z0-9._+\-/~]*$/
+const W_BAD = /[^\x21-\x7e]|['"\\`$(){}]/
+export const firstProgram = (command: string): string | null => {
+  const nl = command.indexOf('\n')
+  const line = (nl < 0 ? command : command.slice(0, nl)).slice(0, 512)
+  const toks = line.split(/[ \t\r\f\v]+/).filter(t => t !== '')
+  const n = toks.length
+  const at = (k: number): string => toks[k] ?? ''
+  let i = 0
+  let skips = 0
+  for (;;) {
+    if (i >= n) return null
+    const t = at(i)
+    if (W_BAD.test(t)) return null
+    if (skips >= 8) break
+    if (W_ASSIGN.test(t)) {
+      i += 1
+      skips += 1
+      continue
+    }
+    if (t === 'cd') {
+      if (i + 1 >= n || W_BAD.test(at(i + 1))) return null
+      if (at(i + 1).endsWith(';')) i += 2
+      else if (i + 2 < n && (at(i + 2) === '&&' || at(i + 2) === ';')) i += 3
+      else return null
+      skips += 1
+      continue
+    }
+    if (t === 'set') {
+      let j = i + 1
+      while (j < n && at(j) !== '&&' && at(j) !== ';' && !at(j).endsWith(';')) {
+        if (W_BAD.test(at(j))) return null
+        j += 1
+      }
+      if (j >= n || W_BAD.test(at(j))) return null
+      i = j + 1
+      skips += 1
+      continue
+    }
+    if (W_WRAP.includes(t)) {
+      i += 1
+      skips += 1
+      if (i < n && at(i).startsWith('-')) return null
+      continue
+    }
+    break
+  }
+  const bare = at(i).replace(/;+$/, '')
+  if (!W_PATHWORD.test(bare)) return null
+  const w = bare.slice(bare.lastIndexOf('/') + 1)
+  if (w.startsWith('-') || W_KEYWORDS.includes(w) || !W_WORD.test(w)) return null
+  return w
+}
+
+// The file-name rule, a file's name: what follows the last "/" of the path, cut to STEP_DETAIL_MAX units, then left out when that cut
+// text holds a refused character (a cut through a pair of units leaves a lone half, which the class turns away)
+const fileLabel = (path: unknown): string => {
+  if (typeof path !== 'string') return ''
+  const cut = path.slice(path.lastIndexOf('/') + 1).slice(0, STEP_DETAIL_MAX)
+  return cut === '' || hasRefused(cut, false) ? '' : cut
+}
+
+// The label of a call, the tool's name and one checked word, from only the named fields of
+// its input. Bash: the first program (the first-program rule); Read, Edit, Write: the file's name (the file-name rule), NotebookEdit's from
+// notebook_path; Agent: its subagent_type (the name rule); Skill: its skill (the name rule); an MCP tool mcp__S__T: T, and S as the word;
+// any other tool: its name (the name rule), with no word. A tool whose own name is not a name reads "tool". Never read: a command's
+// text beyond the first program, a description, a prompt, contents, strings to replace, a pattern, a URL, a query, a result.
+export const stepLabel = (toolName: unknown, input: unknown): { tool: string; detail: string } => {
+  if (typeof toolName !== 'string') return { tool: 'tool', detail: '' }
+  const inp: Record<string, unknown> = isObj(input) ? input : {}
+  if (toolName === 'Bash') return { tool: toolName, detail: typeof inp.command === 'string' ? (firstProgram(inp.command) ?? '') : '' }
+  if (toolName === 'Read' || toolName === 'Edit' || toolName === 'Write') return { tool: toolName, detail: fileLabel(inp.file_path) }
+  if (toolName === 'NotebookEdit') return { tool: toolName, detail: fileLabel(inp.notebook_path) }
+  if (toolName === 'Agent') return { tool: toolName, detail: stepName(inp.subagent_type) }
+  if (toolName === 'Skill') return { tool: toolName, detail: stepName(inp.skill) }
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName)
+  if (mcp !== null) return { tool: stepName(mcp[2]) || 'tool', detail: stepName(mcp[1]) }
+  return { tool: stepName(toolName) || 'tool', detail: '' }
+}
+
+// A stated percentage: in the first PERCENT_LINES_MAX lines (PERCENT_UNITS_MAX units at most) of a text, the lines that
+// lead, after Markdown marks, with a whole number 0 to 100 and "%" and hold a count ("a/b" or "a of b"); the last such line
+// gives the number, else null. Nothing else of the text is kept.
+const PERCENT_LEAD = /^[\s*_#>`\-\[\(]*?(\d{1,3})\s?%/
+const PERCENT_COUNT = /(\d{1,4}(?:,\d{3})?)\s?(?:\/|of(?: about| the plan.s)?)\s?(\d{1,4}(?:,\d{3})?)/
+export const percentOf = (text: string): number | null => {
+  let found: number | null = null
+  for (const line of text.slice(0, PERCENT_UNITS_MAX).split('\n').slice(0, PERCENT_LINES_MAX)) {
+    const m = PERCENT_LEAD.exec(line)
+    if (m !== null && Number(m[1]) <= 100 && PERCENT_COUNT.test(line)) found = Number(m[1])
+  }
+  return found
+}
+
+// At rest: main's word is idle, no agent is busy or waiting (one busy for over two hours is not counted, as the message
+// leaves it out), and no background work is marked
+export const isAtRest = (snap: UsageFeedSnap, nowS: number): boolean =>
+  wordOf(snap.main) === 'idle' && Object.keys(agentsToSend(snap.agents, nowS)).length === 0 && snap.background !== true
+
+const epochMs = (line: string | null | undefined): number => (line == null ? 0 : epochOf(line) * 1000)
+
+// The step worked out when a body is built, from the tables and the mod's own snapshot (never session.state).
+// 1. the main thread or any agent the message sends waits at a question or a permission: none.
+// 2. main's word is busy: (a) a main call other than an Agent call is open: the one open longest, more the other main calls;
+//    (b) else a main Agent call is open (main waits for its agent): as 3, else the agent's type from that call;
+//    (c) else, while no composer row has been seen (a `claude -p` session) and a call is open in an agent:
+//    that call, as 3a; (d) else, when known: thinking, since the later of mainFree and the time main's word turned busy.
+// 3. main's word is not busy and an agent is busy: (a) a call is open in an agent: the one open longest
+//    with that agent's type, more the other such calls; (b) else the type of the busy agent that started first, more the
+//    other busy agents. Rules 2c and 3 read only the agents the message sends (agentsToSend), so a call of an agent the
+//    snapshot does not hold, or of a busy agent over two hours old, is never the step, and isAtRest agrees.
+// 4. else none.
+export const stepOf = (
+  calls: ReadonlyMap<string, Call>,
+  agents: ReadonlyMap<string, { type: string; at: number }>,
+  snap: UsageFeedSnap,
+  mainFree: number,
+  known: boolean,
+  composerSeen: boolean,
+  nowS = 0,
+): Step | null => {
+  const mainWord = wordOf(snap.main)
+  if (mainWord === 'waiting') return null
+  const sent = agentsToSend(snap.agents, nowS)
+  if (Object.values(sent).some(line => wordOf(line) === 'waiting')) return null
+  const all = [...calls.values()]
+  const first = (list: Call[]): Call => list.reduce((a, b) => (b.at < a.at || (b.at === a.at && b.n < a.n) ? b : a))
+  const typeByKey = new Map<string, { type: string; at: number }>()
+  for (const [id, a] of agents) typeByKey.set(agentKey(id), a)
+  const typeOf = (id: string): string => stepName(typeByKey.get(agentKey(id))?.type) || 'agent'
+  const sec = (ms: number): number => Math.floor(ms / 1000)
+  const more = (n: number): number => Math.min(Math.max(n, 0), STEP_MORE_MAX)
+  const tool = (c: Call, others: number, agentId?: string): Step => ({
+    k: 'tool',
+    tool: c.tool,
+    ...(c.detail !== '' ? { detail: c.detail } : {}),
+    ...(agentId !== undefined ? { agent: typeOf(agentId) } : {}),
+    more: more(others),
+    at: sec(c.at),
+  })
+  // 3a
+  const agentCall = (): Step | null => {
+    const open = all.filter(c => c.loop !== '' && Object.prototype.hasOwnProperty.call(sent, agentKey(c.loop)))
+    if (open.length === 0) return null
+    const c = first(open)
+    return tool(c, open.length - 1, c.loop)
+  }
+  // 3a, else 3b
+  const ofAgents = (): Step | null => {
+    const call = agentCall()
+    if (call !== null) return call
+    const busy = Object.entries(sent)
+      .filter(([, line]) => wordOf(line) === 'busy')
+      .map(([key, line]) => ({ key, at: typeByKey.get(key)?.at ?? epochMs(line) }))
+    if (busy.length === 0) return null
+    const earliest = busy.reduce((a, b) => (b.at < a.at ? b : a))
+    if (!(earliest.at > 0)) return null
+    return { k: 'agent', agent: stepName(typeByKey.get(earliest.key)?.type) || 'agent', more: more(busy.length - 1), at: sec(earliest.at) }
+  }
+  if (mainWord === 'busy') {
+    const main = all.filter(c => c.loop === '')
+    const own = main.filter(c => c.tool !== 'Agent')
+    if (own.length > 0) return tool(first(own), main.length - 1)
+    const waits = main.filter(c => c.tool === 'Agent')
+    if (waits.length > 0) {
+      const viaAgents = ofAgents()
+      if (viaAgents !== null) return viaAgents
+      const w = first(waits)
+      return { k: 'agent', agent: stepName(w.detail) || 'agent', more: 0, at: sec(w.at) }
+    }
+    if (!composerSeen) {
+      const viaCall = agentCall()
+      if (viaCall !== null) return viaCall
+    }
+    if (!known) return null
+    const since = Math.max(mainFree, epochMs(snap.main))
+    return since > 0 ? { k: 'model', more: 0, at: sec(since) } : null
+  }
+  return ofAgents()
+}
+
+// What a body carries, for an app that asks: the step (stepOf), and the user's prompt while the session is not at rest
+export const progressOf = (p: Progress, snap: UsageFeedSnap, nowS: number): { step: Step | null; prompt: PromptOut | null } => {
+  const step = stepOf(p.calls, p.agents, snap, p.mainFree, p.known, p.composerSeen, nowS)
+  const kept = p.prompt
+  if (kept === null || isAtRest(snap, nowS)) return { step, prompt: null }
+  const at = Math.floor(kept.at / 1000)
+  if (!(at > 0)) return { step, prompt: null }
+  const pctAt = kept.pctAt === undefined ? 0 : Math.floor(kept.pctAt / 1000)
+  return {
+    step,
+    prompt: { at, ...(kept.pct !== undefined && pctAt > 0 ? { pct: kept.pct, pct_at: pctAt } : {}) },
+  }
+}
+
+// Remove the calls of a loop ('' the main thread, else an agent's id); the main thread then has no call open
+export const removeLoop = (p: Progress, loop: string, nowMs: number): void => {
+  for (const [id, c] of [...p.calls]) if (c.loop === loop) p.calls.delete(id)
+  if (loop === '') p.mainFree = nowMs
+}
+
+// A call closes: by its tool_use id; an id the table does not hold changes nothing
+export const closeCall = (p: Progress, id: unknown, nowMs: number): void => {
+  const c = typeof id === 'string' ? p.calls.get(id) : undefined
+  if (c === undefined || typeof id !== 'string') return
+  p.calls.delete(id)
+  if (c.loop === '' && ![...p.calls.values()].some(o => o.loop === '')) p.mainFree = nowMs
+}
+
+// A subagent started (while an app asks): its type and the time. A subagent stopped: its calls and its type.
+export const noteAgentStart = (p: Progress, id: string, type: unknown, nowMs: number): void => {
+  p.agents.delete(id)
+  p.agents.set(id, { type: stepName(type), at: nowMs })
+  while (p.agents.size > STEP_AGENTS_MAX) p.agents.delete(p.agents.keys().next().value as string)
+}
+export const noteAgentStop = (p: Progress, id: string, nowMs: number): void => {
+  if (id === '') return
+  removeLoop(p, id, nowMs)
+  p.agents.delete(id)
+}
+
+// No app asks: the calls, the agents, the percentage and `known` are emptied; the user's prompt's time, the last rest and
+// whether a typed prompt was seen are kept
+export const clearUnasked = (p: Progress): void => {
+  p.calls.clear()
+  p.agents.clear()
+  p.known = false
+  if (p.prompt !== null) {
+    delete p.prompt.pct
+    delete p.prompt.pctAt
+  }
+}
+
+// The session's end or a /clear: everything is cleared
+export const clearAll = (p: Progress): void => {
+  clearUnasked(p)
+  p.prompt = null
+  p.restSince = 0
+  p.mainFree = 0
+  p.composerSeen = false
+  p.restAtEntry = false
+}
+
+// The snapshot after one change: the rest begins (restSince) or ends; when work starts again after more than REST_KEEP_MS of
+// rest, the prompt is dropped (what a later delivery starts is not the user's prompt's)
+export const noteSnap = (p: Progress, snap: UsageFeedSnap, nowMs: number): void => {
+  if (isAtRest(snap, Math.floor(nowMs / 1000))) {
+    if (p.restSince === 0) p.restSince = nowMs
+  } else if (p.restSince !== 0) {
+    if (p.prompt !== null && nowMs - p.restSince > REST_KEEP_MS) p.prompt = null
+    p.restSince = 0
+  }
+}
+
+// Whether the last snapshot noted (noteSnap) was at rest: what a main-thread classic.UserPromptSubmit hook takes at its
+// entry (restAtEntry). It is read from memory, never from $.state: every get of one dispatch reads one moment, whatever
+// the hooks running beside it write meanwhile, so the mod reads $.state once, for a copy that holds no snapshot yet, and
+// works from its own copy after that (an update that started from a hook's earlier read would write back what another
+// hook changed meanwhile: an agent its SubagentStop removed would come back as busy, with its old epoch).
+// No snapshot noted yet, or one last noted while an agent was busy that has since passed the two hours: false.
+export const restedAtLastSnap = (p: Progress): boolean => p.restSince !== 0
+
+// A row the session appended, at the doors prompt, response and tool-result
+export type Row = { door?: unknown; agentId?: unknown; origin?: unknown; message?: unknown }
+
+const blocksOf = (e: Row): unknown[] => {
+  const content = isObj(e.message) ? e.message.content : undefined
+  return Array.isArray(content) ? content : []
+}
+
+// While no app asks (asked false) nothing of e.message is read: of a main row at the door `prompt` only the door, the
+// origin's kind and the agent id, to keep the user's prompt's time and whether a typed prompt was seen.
+export const noteRow = (p: Progress, e: Row, asked: boolean, nowMs: number): void => {
+  const loop = typeof e.agentId === 'string' ? e.agentId : ''
+  const main = loop === ''
+  if (e.door === 'prompt') {
+    if (!main) return
+    const kind = isObj(e.origin) ? e.origin.kind : undefined
+    const rested = p.restAtEntry
+    p.restAtEntry = false
+    if (asked) p.known = true
+    // The user's own Enter, Remote Control, a host's turn; unclassified (`claude -p`) only while no typed prompt has been seen
+    // A row of this mod's own submit (the handoff's `go`, as if typed) starts one too; no other plugin's does
+    const ownSubmit = isObj(e.origin) && kind === 'plugin' && e.origin.name === MOD_NAME && e.origin.asUser === true
+    const starts = (typeof kind === 'string' && PROMPT_KINDS.includes(kind)) || (kind === 'unclassified' && !p.composerSeen) || ownSubmit
+    if (kind === 'composer') p.composerSeen = true
+    if (starts) {
+      // A prompt that came when the session was at rest removes the main thread's calls (one typed while a turn runs does not)
+      if (rested) removeLoop(p, '', nowMs)
+      p.prompt = { at: nowMs }
+      p.mainFree = nowMs
+    }
+    return
+  }
+  if (!asked) return
+  if (e.door === 'response') {
+    if (main) p.known = true
+    for (const b of blocksOf(e)) {
+      if (!isObj(b)) continue
+      if (b.type === 'tool_use' && typeof b.id === 'string' && b.id !== '' && b.id.length <= 128) {
+        const label = stepLabel(b.name, b.input)
+        p.calls.delete(b.id)
+        p.calls.set(b.id, { loop, tool: label.tool, detail: label.detail, at: nowMs, n: (p.serial += 1) })
+        while (p.calls.size > STEP_CALLS_MAX) p.calls.delete(p.calls.keys().next().value as string)
+      } else if (b.type === 'text' && main && p.prompt !== null && typeof b.text === 'string') {
+        const pct = percentOf(b.text)
+        if (pct !== null) {
+          p.prompt.pct = pct
+          p.prompt.pctAt = nowMs
+        }
+      }
+    }
+  } else if (e.door === 'tool-result') {
+    for (const b of blocksOf(e)) if (isObj(b) && b.type === 'tool_result') closeCall(p, b.tool_use_id, nowMs)
+  }
+}
