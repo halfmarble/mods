@@ -115,6 +115,7 @@ import {
   readingsOf,
   sameReadings,
   restedAtLastSnap,
+  takeDropped,
   percentOf,
   progressOf,
   removeLoop,
@@ -331,6 +332,30 @@ test('pure: agents sent: old busy dropped, 64 latest kept', () => {
   expect('a5' in sent).toBe(false)
 })
 
+test('pure: agents sent past 64: a waiting one is kept first, the order stays the latest first, and rule 1 sees it', () => {
+  const now = 100_000
+  const many: Record<string, string> = { w: `waiting ${now - 500}` }
+  for (let i = 0; i < 70; i++) many[`a${i}`] = `busy ${now - 100 + i}`
+  const sent = agentsToSend(many, now)
+  expect(Object.keys(sent).length).toBe(64)
+  // the waiting one, the oldest of 71, is kept; of the busy ones the 63 latest
+  expect(sent.w).toBe(`waiting ${now - 500}`)
+  expect('a7' in sent).toBe(true)
+  expect('a6' in sent).toBe(false)
+  const order = Object.keys(sent)
+  expect(order[0]).toBe('a69')
+  expect(order[63]).toBe('w')
+  // at 64 or fewer nothing is left out, whatever the words
+  const few: Record<string, string> = { w: `waiting ${now - 500}` }
+  for (let i = 0; i < 63; i++) few[`a${i}`] = `idle ${now - 100 + i}`
+  expect(Object.keys(agentsToSend(few, now)).length).toBe(64)
+  // rule 1: main busy with a call open, an agent waiting past the 64 latest: no step
+  const calls = mkCalls(['c1', '', 'Bash', 'make', now - 10])
+  expect(stepOf(calls, mkAgents(), mkSnap(`busy ${now - 20}`, many), 0, true, true, now)).toBe(null)
+  // the same with the waiting one turned busy: the call is the step
+  expect(stepOf(calls, mkAgents(), mkSnap(`busy ${now - 20}`, { ...many, w: `busy ${now - 500}` }), 0, true, true, now)).not.toBe(null)
+})
+
 test('pure: the record and the end message', () => {
   const base = {
     nowMs: 5_000_500,
@@ -351,7 +376,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.14.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.15.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -367,7 +392,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.14.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.15.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1091,7 +1116,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.14.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.15.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2167,7 +2192,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.14.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.15.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2208,7 +2233,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.14.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.15.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -4604,11 +4629,12 @@ test('prompt: composer, bridge and sdk start it at the door prompt on main; kind
   }
 })
 
-test('prompt: a row of an agent at the door prompt, and a row of kind composer at any other door, start none', () => {
+test('prompt: a row of an agent at the door prompt, and a row of kind composer at any other door but command, start none', () => {
   const p = emptyProgress()
   noteRow(p, promptRow('composer', 'prompt', 'ag1'), true, nowMs)
   expect([p.prompt, p.composerSeen]).toEqual([null, false])
-  for (const door of ['queue', 'delivery', 'command', 'notice', 'attachment', 'response', 'tool-result']) {
+  // the door command's composer row starts it (a typed slash command that runs a turn): its own test
+  for (const door of ['queue', 'delivery', 'notice', 'attachment', 'response', 'tool-result']) {
     noteRow(p, promptRow('composer', door), true, nowMs)
     expect([door, p.prompt, p.composerSeen]).toEqual([door, null, false])
   }
@@ -4728,6 +4754,40 @@ test('prompt: at rest the main thread\'s calls are removed by the user\'s prompt
   expect(p.prompt).toEqual({ at: nowMs + 2000 })
 })
 
+test('prompt: a typed slash command that runs a turn starts the time at its row at the door command (origin composer); one of any other origin does not', () => {
+  const p = emptyProgress()
+  noteRow(p, useRow('stale', 'Bash', { command: 'ls' }), true, nowMs)
+  // rows of commands that run no turn (measured): origin unclassified or engine; nothing starts, the flag is left
+  p.restAtEntry = true
+  noteRow(p, promptRow('unclassified', 'command'), true, nowMs + 1000)
+  noteRow(p, promptRow('engine', 'command'), true, nowMs + 1000)
+  expect(p.prompt).toBe(null)
+  expect(p.restAtEntry).toBe(true)
+  expect([...p.calls.keys()]).toEqual(['stale'])
+  // an agent's row at the door command starts nothing
+  noteRow(p, promptRow('composer', 'command', 'ag'), true, nowMs + 1500)
+  expect(p.prompt).toBe(null)
+  // the command that runs a turn (measured): its UserPromptSubmit found the session at rest, its row takes the flag, removes
+  // main's stale call and starts the time, while no app asks too
+  noteRow(p, promptRow('composer', 'command'), false, nowMs + 2000)
+  expect(p.prompt).toEqual({ at: nowMs + 2000 })
+  expect(p.restAtEntry).toBe(false)
+  expect([...p.calls.keys()]).toEqual([])
+  expect(p.composerSeen).toBe(true)
+})
+
+test('prompt: a prompt that did not enter takes the rest flag (takeDropped) and says whether the session was at rest', () => {
+  const p = emptyProgress()
+  p.restAtEntry = true
+  expect(takeDropped(p)).toBe(true)
+  expect(p.restAtEntry).toBe(false)
+  expect(takeDropped(p)).toBe(false)
+  // a later starting row with no UserPromptSubmit before it (measured) no longer finds a stale flag: main's call stays
+  noteRow(p, useRow('live', 'Bash', { command: 'make' }), true, nowMs)
+  noteRow(p, promptRow('composer'), true, nowMs + 1000)
+  expect([...p.calls.keys()]).toEqual(['live'])
+})
+
 test('prompt: isAtRest, main idle with no agent and no background mark; a busy agent over 2 h old does not count', () => {
   const idle = mkSnap('idle 100')
   expect(isAtRest(idle, 200)).toBe(true)
@@ -4843,7 +4903,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.14.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.15.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -4903,7 +4963,7 @@ const stepOfBody = (b: any) => b.state.step
 const near = (got: number, want: number) => expect([got >= want, got <= want + 2]).toEqual([true, true])
 const SEC = NOW / 1000
 
-test('hook: session.append is registered once, at the doors prompt, response and tool-result, and the event passes on unchanged', async ($, on) => {
+test('hook: session.append is registered once, at the doors prompt, command, response and tool-result, and the event passes on unchanged', async ($, on) => {
   const w = asking(on)
   await start($)
   await w.clock.settle()
@@ -4913,6 +4973,26 @@ test('hook: session.append is registered once, at the doors prompt, response and
   // a row at a door of another kind does nothing and fails nothing
   await ($ as any).session.append({ door: 'attachment', message: { type: 'attachment', content: [] }, origin: { kind: 'engine' } })
   await w.clock.settle()
+})
+
+test('hook: a typed slash command that runs a turn starts the time by its row at the door command; a row there of another origin starts none', async ($, on) => {
+  const w = asking(on, { home: { HOME: '/home/t' } })
+  await start($)
+  await w.clock.settle()
+  // a row at the door command of another origin (a command that runs no turn): no time
+  await append($, 'command', [{ type: 'text', text: 'x' }], { kind: 'unclassified' })
+  await w.clock.settle()
+  await opens($, 'tu0', 'Bash', { command: 'make' })
+  let b = await body($, w)
+  expect(b.state.prompt).toBeUndefined()
+  await closes($, 'tu0')
+  // the hook, then the command's own row of origin composer: the time starts
+  await prompt($)
+  await append($, 'command', [{ type: 'text', text: 'x' }], { kind: 'composer' })
+  await w.clock.settle()
+  await opens($, 'tu1', 'Bash', { command: 'make' })
+  b = await body($, w)
+  expect(b.state.prompt).toMatchObject({ at: expect.any(Number) })
 })
 
 test('hook: an app that says steps gets state.step for a main call open, and no other app does; the call closes by its result row', async ($, on) => {
@@ -4938,7 +5018,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.14.0')
+  expect(b.mod).toBe('1.15.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -5116,6 +5196,36 @@ test('hook: the rest flag is what the last snapshot noted at the entry of classi
   const b = await body($, w)
   expect(word(b.state.main)).toBe('busy')
   expect(stepOfBody(b)).toMatchObject({ k: 'model' })
+})
+
+test('hook: a main prompt that does not enter (prompt.submit answers drop) puts the busy word back to idle when the session was at rest, and leaves it busy when a turn runs', async ($, on) => {
+  const w = asking(on)
+  let drop = true
+  // the engine's chain beneath the mod's prompt.submit hook: UserPromptSubmit runs inside it (measured), then the drop
+  on('prompt.submit', async (_: any, e: any) => {
+    await prompt($, { prompt: e.text })
+    return drop ? { drop: 'UserPromptSubmit operation blocked by hook' } : { text: e.text }
+  })
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await stop($)
+  await w.clock.settle()
+  expect(word(last(w).state.main)).toBe('idle')
+  // at rest, a blocked prompt: busy at its hook, idle again after the drop
+  await $.prompt.submit({ text: 'blocked', wait: false, origin: { kind: 'composer' } })
+  await w.clock.settle()
+  expect(word((await body($, w)).state.main)).toBe('idle')
+  // a turn runs, then a prompt typed meanwhile is dropped: the session stays busy
+  drop = false
+  await $.prompt.submit({ text: 'runs', wait: false, origin: { kind: 'composer' } })
+  await typed($)
+  await w.clock.settle()
+  expect(word((await body($, w)).state.main)).toBe('busy')
+  drop = true
+  await $.prompt.submit({ text: 'blocked while busy', wait: false, origin: { kind: 'composer' } })
+  await w.clock.settle()
+  expect(word((await body($, w)).state.main)).toBe('busy')
 })
 
 test('hook: a prompt typed while a turn runs removes no call: the row comes at the door queue or delivery', async ($, on) => {
@@ -7144,7 +7254,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the twelve words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['summary', 'progress', 'pause', 'stop', 'resume', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.14.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.15.0', 2000, 5, '2.1.341'])
   expect(RESUME_TEXT).toBe('resume')
   expect(CONTINUE_TEXT).toBe('continue')
   expect(PAUSE_TEXT).toBe('Finish the step you are on, then stop and wait until I say resume. Do not start the next step.')
@@ -7501,7 +7611,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.14.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.15.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7607,7 +7717,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.14.0')
+  expect(cmdPost(w).mod).toBe('1.15.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7624,7 +7734,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 1])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.14.0')
+  expect(b.mod).toBe('1.15.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })

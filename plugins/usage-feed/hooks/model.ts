@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.14.0'
+export const MOD_VERSION = '1.15.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -615,11 +615,16 @@ export const noteCmdWord = (c: Cmd, word: Word, agentId: string | undefined): vo
 // The slash command a command.run hook sees: Remote Control turned on, by whoever typed it
 export const isRemoteRun = (command: unknown): boolean => command === 'remote-control'
 
-// The agents a message carries: no busy one older than two hours, and the 64 with the latest epochs
+// The agents a message carries: no busy one older than two hours, and at most 64, the latest epochs first. Past 64 the
+// waiting ones are kept first, so that one waiting is never left out while a busy or idle one is sent (rule 1 of stepOf
+// and the app read only what is sent); the order stays the latest epochs first
 export const agentsToSend = (agents: Record<string, string>, nowS: number): Record<string, string> => {
   const live = Object.entries(agents).filter(([, line]) => !(wordOf(line) === 'busy' && nowS - epochOf(line) > AGENT_BUSY_MAX_AGE_S))
   live.sort((a, b) => epochOf(b[1]) - epochOf(a[1]) || (a[0] < b[0] ? -1 : 1))
-  return Object.fromEntries(live.slice(0, AGENTS_MAX))
+  if (live.length <= AGENTS_MAX) return Object.fromEntries(live)
+  const waits = (e: [string, string]): boolean => wordOf(e[1]) === 'waiting'
+  const kept = new Set([...live.filter(waits), ...live.filter(e => !waits(e))].slice(0, AGENTS_MAX).map(e => e[0]))
+  return Object.fromEntries(live.filter(e => kept.has(e[0])))
 }
 
 // The bundle IDs to feed: the release ID, then the valid ones of the option (comma-separated, four at most)
@@ -1495,11 +1500,12 @@ export type Progress = {
   restSince: number
   // when the main thread last had no call open (ms)
   mainFree: number
-  // whether a row of origin kind composer has come at the door `prompt` on main since the session's start or last /clear
+  // whether a row of origin kind composer has come at the door `prompt` or `command` on main since the session's start or last /clear
   composerSeen: boolean
-  // whether "thinking" may be said: a main row has been seen at the door `prompt` or `response` since an app asked
+  // whether "thinking" may be said: a main row has been seen at the door `prompt`, `command` or `response` since an app asked
   known: boolean
-  // whether the session was at rest at the entry of the last classic.UserPromptSubmit hook; taken by the next prompt row
+  // whether the session was at rest at the entry of the last classic.UserPromptSubmit hook; taken by the next prompt row, a
+  // typed slash command's row, or a prompt that did not enter (takeDropped)
   restAtEntry: boolean
   serial: number
 }
@@ -1799,7 +1805,17 @@ export const noteSnap = (p: Progress, snap: UsageFeedSnap, nowMs: number): void 
 // No snapshot noted yet, or one last noted while an agent was busy that has since passed the two hours: false.
 export const restedAtLastSnap = (p: Progress): boolean => p.restSince !== 0
 
-// A row the session appended, at the doors prompt, response and tool-result
+// A main prompt that did not enter (prompt.submit's result holds `drop`: a hook's refusal, a settings hook's block, the
+// engine's own): no row at the door `prompt` or `command` comes to take restAtEntry, and no turn.complete writes idle (a
+// plugin hook's block measured on Claude Code 2.1.345; the others reasoned). The flag is taken here, so that a later starting
+// row does not find it stale; whether the session was at rest at the prompt's entry is returned, for the idle word
+export const takeDropped = (p: Progress): boolean => {
+  const rested = p.restAtEntry
+  p.restAtEntry = false
+  return rested
+}
+
+// A row the session appended, at the doors prompt, command, response and tool-result
 export type Row = { door?: unknown; agentId?: unknown; origin?: unknown; message?: unknown }
 
 const blocksOf = (e: Row): unknown[] => {
@@ -1807,14 +1823,18 @@ const blocksOf = (e: Row): unknown[] => {
   return Array.isArray(content) ? content : []
 }
 
-// While no app asks (asked false) nothing of e.message is read: of a main row at the door `prompt` only the door, the
-// origin's kind and the agent id, to keep the user's prompt's time and whether a typed prompt was seen.
+// While no app asks (asked false) nothing of e.message is read: of a main row at the door `prompt` or `command` only the
+// door, the origin's kind and the agent id, to keep the user's prompt's time and whether a typed prompt was seen.
 export const noteRow = (p: Progress, e: Row, asked: boolean, nowMs: number): void => {
   const loop = typeof e.agentId === 'string' ? e.agentId : ''
   const main = loop === ''
-  if (e.door === 'prompt') {
+  if (e.door === 'prompt' || e.door === 'command') {
     if (!main) return
     const kind = isObj(e.origin) ? e.origin.kind : undefined
+    // A typed slash command that runs a turn appends its row at the door `command` with origin composer, after its
+    // UserPromptSubmit and before its turn starts; one that runs no turn appends none of that origin (measured on Claude
+    // Code 2.1.345, a plugin command and four that run no turn). Only that row starts the time; the door's other rows are let be
+    if (e.door === 'command' && kind !== 'composer') return
     const rested = p.restAtEntry
     p.restAtEntry = false
     if (asked) p.known = true

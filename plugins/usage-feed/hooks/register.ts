@@ -107,6 +107,7 @@ import {
   readingsOf,
   sameReadings,
   restedAtLastSnap,
+  takeDropped,
   marketplaceFailure,
   parseAnswerReply,
   parseReply,
@@ -1139,7 +1140,8 @@ const observe = async ($: EngineInterface, ctx: Ctx, step: Step | null): Promise
 
 // Whether the session was at rest at the entry of a main-thread classic.UserPromptSubmit hook, before that hook's next(e)
 // and before its word turns busy: what the mod's own last snapshot noted, never session.state (which has turned busy by
-// then). Taken by the next row at the door `prompt` (noteRow). Never fails the event. It makes no `$` call: the flag is
+// then). Taken by the next row at the door `prompt`, or a typed slash command's at the door `command` (noteRow), or by a
+// prompt that did not enter (takeDropped). Never fails the event. It makes no `$` call: the flag is
 // what the mod's own snapshots noted (restedAtLastSnap), and a $.state read would give this dispatch's one moment, not
 // what the hooks running beside it have written. The updates queued before the entry land first.
 const noteRestAtEntry = async (ctx: Ctx, e: unknown): Promise<void> => {
@@ -1448,15 +1450,26 @@ export const register: Register = (on, options) => {
     // the engine does not know the event: the mod goes on without commands
   }
   // A prompt of the main thread: only the agent id and the origin's kind are read, for the hold (noteCmdPrompt): his own typing
-  // at the Mac ends a pause or a stop, any other kind keeps it. The mod's own submits raise none. An observer.
+  // at the Mac ends a pause or a stop, any other kind keeps it. The mod's own submits raise none. Of the engine's answer only
+  // whether it holds a `drop` string is read (the prompt did not enter), never the string. An observer.
   try {
-    on('prompt.submit', ($, e, next) => {
+    on('prompt.submit', async ($, e, next) => {
       try {
         if (noteCmdPrompt(ctx.cmd, e as unknown as { agentId?: unknown; origin?: unknown })) kickCmds($, ctx)
       } catch {
         // an observer must not fail the event
       }
-      return next(e)
+      const r = await next(e)
+      // A main prompt that did not enter: the flag its UserPromptSubmit set is taken (takeDropped), and when the session was
+      // at rest at that entry the busy word that hook wrote is put back to idle, as no turn.complete will
+      try {
+        if (!(e as { agentId?: unknown }).agentId && typeof (r as { drop?: unknown }).drop === 'string' && takeDropped(ctx.pp)) {
+          await observe($, ctx, wordStep(undefined, 'idle'))
+        }
+      } catch {
+        // as observe
+      }
+      return r
     })
   } catch {
     // the engine does not know the event: a hold then ends only by a word or a clear
@@ -1478,11 +1491,11 @@ export const register: Register = (on, options) => {
   } catch {
     // the engine does not know the event: the mark is then set only by the mod's own run
   }
-  // The rows the session appends, at the three doors the step and the prompt read: an observer. It notes in a try of its own, calls no
+  // The rows the session appends, at the four doors the step and the prompt read: an observer. It notes in a try of its own, calls no
   // `$` and awaits nothing, and returns next(e) as it is. While no app asks it reads nothing of the row's message. It is
   // registered in a try, so that an engine without the event does not stop the mod.
   try {
-    on('session.append', { door: ['prompt', 'response', 'tool-result'] }, (_$, e, next) => {
+    on('session.append', { door: ['prompt', 'command', 'response', 'tool-result'] }, (_$, e, next) => {
       try {
         noteRow(ctx.pp, e as unknown as Row, asked(ctx), ppNow(ctx))
       } catch {

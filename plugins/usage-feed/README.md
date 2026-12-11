@@ -129,7 +129,8 @@ to your iPhone" is on), each update also carries, inside `state`, after the keys
   has one open longest; a session that waits at a question or a permission has none.
 - `prompt`: the second your prompt came (`at`) and, when the session stated in a reply a line that starts with a whole
   percentage and holds a count ("40% - 2/5"), that number (`pct`) and the second it was stated (`pct_at`). A prompt is
-  your own typed prompt, a `claude -p` prompt, or Remote Control's or a host's; it is kept across the short rests between an agent's stop and the
+  your own typed prompt, a slash command you type that runs a turn (since 1.15.0, measured in a terminal on Claude Code
+  2.1.345 with a plugin's command; one that runs none, such as `/model` or `/clear`, starts none), a `claude -p` prompt, or Remote Control's or a host's; it is kept across the short rests between an agent's stop and the
   next turn, is not sent while the session is at rest (the main thread idle, no agent at work or waiting, no background work marked; an agent at work for more than two hours is not counted), and is dropped
   when work starts after the session has been at rest for more than 60 seconds.
 
@@ -403,8 +404,10 @@ the mod only observes: it passes every event on as it received it and never answ
 It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`,
 `$.prompt.submit` for the handoff's `go` and for a command's prompt, `$.turn.abort` and `$.command.run` for a command,
 and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
-above, `$.process.run`. It also listens to the prompts and slash commands of the session, reading only a prompt's origin kind
-(to end a hold when you type) and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
+above, `$.process.run`. It also listens to the prompts and slash commands of the session, reading only a prompt's or a
+slash command's origin kind (to end a hold when you type, and, since 1.15.0, to start the time spent at a slash command
+you type that runs a turn), whether a prompt entered (since 1.15.0; never the reason Claude Code gives when it did not),
+and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
 20 seconds after a stop from your iPhone), whether the text that starts a turn of the main thread holds the stop's own
 prompt; it compares that text and keeps, sends and logs none of it.
 
@@ -497,6 +500,11 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.15.0**: a slash command you type that runs a turn starts the time spent, as a typed prompt does; one that runs
+  none does not. A prompt that does not enter (a hook blocks it) no longer leaves the session marked busy when it was
+  at rest, and no longer leaves behind the note that it came at rest, which a later prompt could take. Past 64 agents
+  an update keeps the waiting ones first, so a session waiting at an agent's question still sends no step. For the first two the
+  mod reads a slash command's origin kind and whether a prompt entered (above).
 - **1.14.0**: commands from your iPhone (above): when devTopBars' switch "Send commands from your iPhone" is on, a
   button on the phone makes the mod submit one of its own prompts to the session, abort its turn and ask it to stop
   what it left running, or run `/compact`, `/remote-control` or `/exit`. Only a word and an id travel. The update
