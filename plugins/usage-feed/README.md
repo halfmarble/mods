@@ -5,7 +5,8 @@ and what each of your running sessions is doing. devTopBars shows the 5-hour and
 and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
 workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), handoff (idle, and its last reply hands
 off to a new session), or wrap-up (idle, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
-to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff).
+to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff). With devTopBars' switches on,
+it can also take your answer to a question, an Allow or a Deny for a tool, a handoff or a command from your iPhone (below).
 
 usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic. Claude and
 Claude Code are trademarks of Anthropic.
@@ -41,7 +42,7 @@ Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own fo
 (`~/Library/Containers/com.halfmarblellc.upmonitor/Data/m.sock`; the bundle ID keeps the app's earlier name).
 It sends only to the app on this Mac and writes nothing to disk. If you turn on the app's switch to send sessions to
 your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
-(Terminal or the desktop app) and its Terminal tab position, its context, cost, duration and prompt-cache figures, your
+(Terminal or the desktop app), its Terminal tab position and whether its tab is the one in front, its context, cost, duration and prompt-cache figures, your
 usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), to your own iCloud.
 When devTopBars is not running the mod's attempt is
 refused at once and costs next to nothing.
@@ -74,6 +75,11 @@ For each session, about every 10 seconds and at each change:
 - where the session runs (`surface`): `terminal`, `desktop` (the Claude desktop app) or `daemon` (a
   background session that Claude Code's daemon runs), from
   `CLAUDE_CODE_ENTRYPOINT` or, where that does not say, the session's surfaces; none for a `claude -p` run;
+- for a session in Apple's Terminal only, whether its Terminal tab is the one in front of you (`focus`: `focused` or
+  `blurred`; another app in front reads `blurred`), as Claude Code reports it. A session in tmux or in another
+  terminal program, a desktop session and a `claude -p` run send none. Claude Code says nothing about it until the tab
+  first gains or loses focus, so once, after devTopBars first answers the session, the mod asks Terminal which tab is
+  selected (below, under "A click on a session's row");
 - while the session or one of its subagents waits for you (`ask`, and `agent_asks` by the subagent's id, eight at most;
   they can also be sent when another plugin's hook answers for you, below): for a question, each question (four at most,
   2,000 UTF-16 code units each, an emoji counting two, or 300 for a devTopBars that has not said it takes more, as
@@ -95,6 +101,11 @@ For each session, about every 10 seconds and at each change:
   `"hand": 1`, which it does only while its switch "Hand off sessions from your iPhone" is on: an id of 16 hex digits
   the mod makes for that offer (`hid`). It is kept in the mod's memory only. No text of a reply or of a tool's output
   is sent with it;
+- while the session can take a command from your iPhone (below), and only to a devTopBars that said `"cmds": 1`, which it
+  does only while its switch "Send commands from your iPhone" is on: an id of 16 hex digits the mod makes for the
+  command it would take now (`cid`), the id of the last command it acted on (`cdone`), and a number whose bits say
+  that the session is paused (1), that a command of the mod's own has not finished (2), that Remote Control is on
+  (4) or that the session is stopped (8) (`cflags`, sent while it is not 0). They are kept in the mod's memory only;
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
@@ -225,7 +236,9 @@ session's row in devTopBars' panel. On `{"select":true}` the mod brings that ses
 refusal, an error, no answer, or an empty answer within a second of asking (devTopBars holding too many waits) ends the
 waiting until a later reply says `"wait":true` again, and never sooner than 10 seconds after.
 
-It works only in Terminal. Once, on the first send that needs it, the mod runs
+It works only in Terminal. Once, on the first send that needs it, in any session, Terminal or not (devTopBars' first
+answer to a session that runs in a terminal, a reply that says `"wait":true` or `"cmds": 1`, or a handoff to offer), the
+mod runs
 
 ```
 /bin/sh -c 'printf "%s %s\n" "$TERM_PROGRAM" "$(ps -o tty= -p $PPID)"'
@@ -252,6 +265,18 @@ end tell
 The tty is the only input of the script, and only after the check above. The result is dropped; no title or tty is
 logged, stored or sent. The first run may make macOS ask whether Terminal's child may control Terminal.
 
+The same tty tells which tab is in front. Claude Code reports when a session's tab gains or loses focus, but says
+nothing until the first change. So once, when devTopBars first answers and Claude Code has not yet said, a session
+whose tty was kept runs `/usr/bin/osascript` with this script (1.5 second limit):
+
+```
+tell application "Terminal" to get {frontmost, tty of selected tab of front window}
+```
+
+Only the answer `true` with this session's own tty counts as in front; `false`, or another tab's tty, counts as not in front; any other answer, an error or no answer sends nothing until Claude Code first reports a change. From the first report on, only Claude
+Code's word is sent. The script takes no input. Its answer is kept in the session's memory as one word, never logged,
+stored or sent in any other form. This run, too, may make macOS ask whether Terminal's child may control Terminal.
+
 ### A handoff started from your iPhone
 
 This is for a setup in which a hook of your own queues the next session's prompt, prints the line "To load it in this
@@ -262,9 +287,10 @@ In a session whose main thread ran a Bash call that printed that line on a line 
 `/clear` and then `go` in one sentence that is not negated, whatever else the sentence says, reads as a handoff, and
 the mod makes an id of 16 hex digits for it. Any prompt ends the offer while its turn runs. After a turn that another
 agent's or another session's message or a background task's notice started, the handoff is offered again, under a new
-id; after a turn you started, or a question the session asks in any turn, it is not. The id is offered only while the
-session is idle, with no background work and no question open, only in Apple's Terminal (the same check as for a click
-on a session's row, above) and with Claude Code 2.1.339 or later. It is sent only to a devTopBars that said
+id; after a turn you started, or a question or tool request of the main thread in any turn, it is not. The id is
+offered only while the session is idle, with no background work and no question or tool request open (the main
+thread's or a subagent's), only in Apple's Terminal (the same check as for a click on a session's row, above) and
+with Claude Code 2.1.339 or later. It is sent only to a devTopBars that said
 `"hand": 1`, which it does only while its switch "Hand off sessions from your iPhone" is on.
 
 When you tap the button on your iPhone, devTopBars answers that session's `GET /v1/wait` with `{"handoff":"<the id>"}`.
@@ -275,6 +301,69 @@ the mod's source: nothing from devTopBars, from the network or from a reply is e
 The mod does not check what is queued, so what `go` loads is your hook's choice. With nothing queued for the session,
 the conversation is cleared and Claude Code gets the word `go` alone. The cleared conversation stays saved, and
 `/resume` brings it back.
+
+### Commands from your iPhone
+
+Since 1.14.0, devTopBars can pass one of twelve commands from a button on your iPhone to one session, when its switch
+"Send commands from your iPhone" is on (off by default; it needs "Answer questions from your iPhone", which needs the
+switch that sends your sessions to your iPhone) and
+the session runs in Apple's Terminal (the same check as for a click on a session's row, above) on Claude Code 2.1.341
+or later. devTopBars says so in its reply to the mod's update with `"cmds": 1`.
+
+**Only a word and an id travel.** devTopBars answers the session's `GET /v1/wait` with
+`{"cmd":"<word>","id":"<the id>"}`: those two keys, the word one of the twelve below, the id 16 lowercase hex digits.
+Any other reply is refused whole. What the mod then submits or runs is a constant in its source: nothing from
+devTopBars, from the network or from a reply is ever submitted. The words, and what each does:
+
+- `summary`: submits a prompt that asks for a short status report in a fixed format, and says to carry on with the task
+  afterwards. `progress`: submits a prompt that asks for one line, the progress as a percentage and what it is based on,
+  and says to carry on.
+- `pause`: submits a prompt that asks the session to finish the step it is on, then stop and wait until told `resume`.
+  It is accepted only while a turn runs. `resume` submits the word `resume`; it is accepted only while the session is
+  paused and idle. `continue` submits the word `continue`.
+- `stop`: aborts the turn that runs, then, once two seconds have passed with no new turn begun and none still running
+  (ten at most), submits a prompt that asks the session to stop any background command it started in that turn and to
+  wait until told `continue`. Aborting a turn ends the turn but leaves a command that was running to carry on in the
+  background, which is why the prompt asks the session to stop it. Until the stop prompt's own turn begins, the mod also
+  aborts any other turn of the main thread that begins (a subagent's is let be): when that command ends soon after the
+  abort, its notice would begin a turn in which the session carries on with the task. A turn still running when two
+  seconds are up is aborted again. While only background work is listed and no turn runs, the prompt alone is
+  submitted, under the same watch. The watch ends at the latest twenty seconds after the stop. If you send a prompt
+  of your own before the stop prompt is sent (typed at the Mac, or by Remote Control or another client), the watch ends,
+  your turn runs, and the stop prompt is not sent.
+- `quiet`: submits a prompt that asks the session not to send you push notifications until told otherwise; the
+  session decides whether it obeys, and nothing in the mod blocks a tool call. `notify` submits the opposite.
+- `compact`, `remote` and `exit` run the slash commands `/compact`, `/remote-control` and `/exit`. `prepare` submits a
+  prompt that asks the session to prepare a handoff to a new session.
+
+Every prompt is submitted as the user's (`asUser`); while a turn runs it enters that turn at its next step, and at
+idle it starts a turn of its own.
+
+**An id acts once, and only where the word fits.** The id is made by the mod, offered in `cid` while the session is
+interactive, in a terminal, with no question or tool request open (the main thread's or a subagent's), and replaced
+at the start and at the end of each main turn, when the main thread asks a question or asks to run a tool, at a clear,
+and when a command arrives (whether or not it acts). A tool call that asks nothing, or a subagent that asks nothing,
+does not replace it; while a subagent's question or tool request is open none is offered, and a new one is made after it.
+So a tap made in one turn does nothing in the next. When a word arrives with the id held, the mod checks it again
+against the session as it stands: no question or tool request of the main thread open; and for each word whether a turn
+runs or background work is listed, whether the session is paused or stopped, and whether another command of the mod's
+own is still pending. `stop` is the one word that passes while another is pending (except `compact` and another
+`stop`). A word that does not fit is dropped, the id spent, and `cdone` is left as it was; one that acts sets `cdone`
+to its id. Where a prompt or command is submitted, the mod does not wait for it: the next command can arrive at once.
+`remote` is accepted once: the mod notes that Remote Control is on when its own `/remote-control` ends, or when a
+`/remote-control` is typed in the session, and never runs it a second time, since a second one opens a dialog that
+waits for someone at the Mac.
+
+**A pause or a stop holds the session.** After `pause` or `stop` the mod accepts only `resume` (after a pause),
+`continue` (after a stop), `stop` (while something still runs) and `notify`, until the hold ends. A hold ends with
+`resume` or `continue`, at a clear, at the session's end, or when you type a prompt at the Mac yourself. A message
+from another session, a background task's notice and any other kind of prompt keep it. A hold lasts only as long as the
+model keeps to the prompt; it is the mod's own record that the session was told to wait, not something Claude Code
+enforces.
+
+Nothing of a command is logged or written to disk; the id, the hold and the marks are kept in the mod's memory, and a
+reload of the mod forgets them. A reloaded mod does not know a turn that was already running, so until the next turn
+begins it refuses `pause`, and `stop` unless background work is listed.
 
 ## Updates
 
@@ -308,11 +397,16 @@ Of the commands' output the mod keeps only a result and sends it, in every updat
 is left out. No other text of the output is stored, sent or logged. A session that already runs keeps its old version
 until you restart it; the update takes effect in new sessions and after a restart.
 
-Apart from the handoff in "A handoff started from your iPhone" above and the two cases in "Answering a question from
-your iPhone" and "Allowing or denying a tool from your iPhone" below, the mod only observes: it passes every event on
-as it received it and never answers a permission or changes a prompt. It reads and writes no file itself, and calls
-only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`, `$.prompt.submit` for the handoff's `go` and, for the tab
-titles, the update, the click and the handoff's Terminal check above, `$.process.run`.
+Apart from the handoff in "A handoff started from your iPhone" above, the commands in "Commands from your iPhone" above
+and the two cases in "Answering a question from your iPhone" and "Allowing or denying a tool from your iPhone" below,
+the mod only observes: it passes every event on as it received it and never answers a permission or changes a prompt.
+It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`,
+`$.prompt.submit` for the handoff's `go` and for a command's prompt, `$.turn.abort` and `$.command.run` for a command,
+and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
+above, `$.process.run`. It also listens to the prompts and slash commands of the session, reading only a prompt's origin kind
+(to end a hold when you type) and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
+20 seconds after a stop from your iPhone), whether the text that starts a turn of the main thread holds the stop's own
+prompt; it compares that text and keeps, sends and logs none of it.
 
 ## Answering a question from your iPhone
 
@@ -366,13 +460,16 @@ the Allow or the Deny you sent from your iPhone. It does so only when all of the
   iPhone"), and devTopBars says so in its reply to the mod's update with `"asks": 4`;
 - the tool is `Bash`, `Write` or `Edit`. Every other tool, and always `ExitPlanMode` and `EnterPlanMode`, stays with the
   dialog on your Mac, and so does a request whose input is empty or is not an object;
-- everything an Allow would approve can be shown whole: at most 2,000 UTF-16 code units, the folder at most 300, and
-  none of these kinds of character: a control character (a newline and a tab are allowed in the text shown, never in the
-  folder), a format character, a line or paragraph separator, right-to-left text, half of a surrogate pair, a space
-  other than the plain one (such as a no-break, narrow no-break or ideographic space), the four Hangul fillers, the
-  Braille pattern blank, the object replacement character, or a character that Unicode marks as default-ignorable, which
-  a screen is meant to show as nothing. The variation selectors are among those, so a request with an emoji that carries
-  one (a warning sign followed by U+FE0F, say) stays on your Mac. A request that fails any of these is sent by its
+- everything an Allow would approve can be shown whole: at most 2,000 UTF-16 code units, the folder at most 300, and the
+  text shown and the folder hold none of these kinds of character: a control character (a newline and a tab are allowed
+  in the text shown, never in the folder), a format character, a line or paragraph separator, right-to-left text, half
+  of a surrogate pair, a space other than the plain one (such as a no-break, narrow no-break or ideographic space), the
+  four Hangul fillers, the Braille pattern blank, the object replacement character, or a character that Unicode marks as
+  default-ignorable, which a screen is meant to show as nothing. The variation selectors are among those, so a request
+  with an emoji that carries one (a warning sign followed by U+FE0F, say) stays on your Mac. Where the text shown is the
+  input as JSON (a `Write`, an `Edit`, or a `Bash` request with any key but its command and its description), JSON
+  writes a control character from U+0000 to U+001F, and half of a surrogate pair, as an escape (`\u001b`, say), so one
+  of those inside the input does not keep the request on your Mac. A request that fails any of these is sent by its
   tool's name only and cannot be answered from the phone.
 
 The phone shows, for a `Bash` request that holds nothing but a command (and its description), the command, as it is;
@@ -400,27 +497,45 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.14.0**: commands from your iPhone (above): when devTopBars' switch "Send commands from your iPhone" is on, a
+  button on the phone makes the mod submit one of its own prompts to the session, abort its turn and ask it to stop
+  what it left running, or run `/compact`, `/remote-control` or `/exit`. Only a word and an id travel. The update
+  carries `cid`, `cdone` and `cflags`, only to a devTopBars that says `"cmds": 1`; what the mod sends to one that does
+  not is unchanged but for the version. While a stop's guard is up (up to 20 seconds), the mod compares the text that
+  starts each turn of the main thread with the stop's own prompt (above): the one exception to 1.11.0's "never its
+  text"; it keeps, sends and logs none of that text.
+- **1.13.0**: for a session in Apple's Terminal, sends whether its tab is the one in front (`focus`), from Claude
+  Code's own report and one read of Terminal when devTopBars first answers (above). The tty read that the click uses
+  now runs at that first answer, for every session in a terminal, rather than at devTopBars' first `"wait":true`. A
+  devTopBars that does not read `focus` shows what it showed before.
 - **1.12.0**: sends, with each 5-hour and weekly usage figure, the second the mod first saw that figure (`read_at`).
   A devTopBars that does not read it shows what it showed before; nothing else the mod sends changes.
-- **1.11.0**: a handoff can be started from your iPhone when devTopBars' switch "Hand off sessions from your iPhone"
-  is on (above): on devTopBars' word, and only in Apple's Terminal, the mod clears the conversation and submits the one
+- **1.11.0**: a handoff can be started from your iPhone when devTopBars' switch "Hand off sessions from your iPhone" is
+  on (above): on devTopBars' word, and only in Apple's Terminal, the mod clears the conversation and submits the one
   word `go`. A reply that says to type `/clear` and then `go`, in a session where the line named above was printed, now
-  reads as a handoff (`handoff`), to every devTopBars. The id of the offer (`state.hid`) is sent only to a devTopBars
-  that says `"hand": 1`; what the mod sends to one that does not is unchanged but for that reading.
+  reads as a handoff (`handoff`), to every devTopBars. To see that line the mod reads the standard output of each `Bash`
+  call the main session makes, whatever devTopBars' switches, and keeps only whether the line was there; of each prompt
+  or message delivered to the main session it reads only where it came in, its kind and whose it is, never its text, to
+  tell yours from another session's or a task's. The id of the offer (`state.hid`) is sent only to a devTopBars that
+  says `"hand": 1`; what the mod sends to one that does not is unchanged but for that reading.
 - **1.10.0**: while devTopBars asks (`"steps": 1`, above), sends the session's current step and the prompt's progress,
   `state.step` and `state.prompt`; every update says `"reply_max": 128`, and the mod reads a reply of up to 128 bytes. What
-  the mod sends to a devTopBars that does not say `"steps"` is unchanged but for `"reply_max"`.
+  the mod sends to a devTopBars that does not say `"steps"` is unchanged but for `"reply_max"`. To find the step and
+  the progress, while devTopBars asks, the mod reads the prompt, reply and tool-result entries the session adds; while
+  it does not, it reads nothing of their text.
 - **1.9.0**: allows or denies a main-session tool request (`Bash`, `Write`, `Edit`) from your iPhone when devTopBars' switch
   "Allow or deny tools from your iPhone" is on (above). Only then, and only to that devTopBars, the request's text and
   folder are sent; what the mod sends to a devTopBars that does not say `"asks": 4` is unchanged.
 - **1.8.0**, the first version here since 1.6.0:
   - answers a main-session question from your iPhone when devTopBars' switch "Answer questions from your iPhone" is on
-    (above). The permission-request hook now waits for that answer; every other hook is unchanged;
+    (above). The permission-request hook now waits for that answer, and the hooks that see the question answered at
+    your Mac, or the turn or session end, stop that wait; no other hook waits or answers;
   - sends a question whole, up to 2,000 UTF-16 code units, in a message of up to 64,000 bytes, to a devTopBars whose
     reply says `"asks": 2` or more ("Long questions", above); 1.6.0 cut every question to 300 and kept every message
     under 16,000 bytes;
   - to a devTopBars whose reply says nothing of `"asks"`, sends each question cut to 300 code units in a message under
-    16,000 bytes, as 1.6.0 did.
+    16,000 bytes, the limits 1.6.0 kept; where a message is still too long, it cuts the main session's questions
+    shorter before it drops their text, where 1.6.0 dropped it at once.
 
 ## Options
 

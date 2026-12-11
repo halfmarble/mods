@@ -5,7 +5,7 @@ is not affiliated with, sponsored by or endorsed by Anthropic. Claude and Claude
 
 | Mod | What it does |
 | --- | --- |
-| [`usage-feed`](plugins/usage-feed/) | Sends your Claude Code plan usage and each session's state to devTopBars, the macOS menu-bar app, over a socket on your Mac. |
+| [`usage-feed`](plugins/usage-feed/) | Sends your Claude Code plan usage and each session's state to devTopBars, the macOS menu-bar app, over a socket on your Mac; when you switch it on there, it also acts on the answers and commands you send from your iPhone. |
 
 ## Install
 

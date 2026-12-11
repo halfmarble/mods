@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.12.0'
+export const MOD_VERSION = '1.14.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -31,6 +31,8 @@ export const WAIT_RACE_MS = 28000
 export const SELECT_TIMEOUT_MS = 3000
 export const TTY_READ_TIMEOUT_MS = 1500
 // The child's parent is the claude process: its TERM_PROGRAM and the tty it runs on, as "Apple_Terminal ttys007"
+// The one read of which Terminal tab is in front: the answer is read by parseFrontLine, as "true, /dev/ttys003"
+export const FRONT_ARGV = ['/usr/bin/osascript', '-e', 'tell application "Terminal" to get {frontmost, tty of selected tab of front window}']
 export const TTY_SCRIPT = ['/bin/sh', '-c', 'printf "%s %s\\n" "$TERM_PROGRAM" "$(ps -o tty= -p $PPID)"']
 // The marketplace first (a plugin update alone does not fetch), then the plugin; each may take this long
 export const UPDATE_TIMEOUT_MS = 120000
@@ -398,6 +400,221 @@ export const handoffOffer = (p: OfferIn): boolean =>
   versionAtLeast(p.version, CC_MIN_HANDOFF_VERSION) &&
   p.tty
 
+
+// ---------------------------------------------------------------- commands from the phone
+
+// The twelve words a command can be, in the order a list of them is shown. Only a word and an id travel from the phone; what
+// the mod then submits or runs is one of the constants below, never text from the app, the network or a reply.
+export const COMMAND_WORDS = ['summary', 'progress', 'pause', 'stop', 'resume', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'] as const
+export type CommandWord = (typeof COMMAND_WORDS)[number]
+export const isCommandWord = (v: unknown): v is CommandWord => typeof v === 'string' && (COMMAND_WORDS as readonly string[]).includes(v)
+
+// The oldest Claude Code the commands were measured on; a stop submits STOP_TEXT once a span of STOP_WAIT_MS after its abort
+// passes with no main turn started and none held, waiting at most STOP_WAIT_ROUNDS such spans; its guard stays up at most twice
+// STOP_WAIT_ROUNDS spans from when it goes up
+export const CC_MIN_COMMAND_VERSION = '2.1.341'
+export const STOP_WAIT_MS = 2000
+export const STOP_WAIT_ROUNDS = 5
+
+// The prompts the mod submits as the user's (asUser), each a constant. The summary asks for a short status report and
+// then tells the session to carry on with the task.
+export const SUMMARY_TEXT = [
+  'Pause and give me a quick status check on the task you\'re working on. Keep it under 150 words, plain language, in exactly this format:',
+  '',
+  '**Task:** One sentence: what you\'re working on and the end goal.',
+  '**Done:** 3–5 short bullets of what\'s finished (results, not process).',
+  '**Now:** What you were in the middle of.',
+  '**Left:** Short bullets of the remaining steps.',
+  '**Progress:** Rough % complete, and what it\'s based on (e.g. "4 of 7 steps").',
+  '**Time so far:** Work this out from message timestamps, tool output or the system date if you can see them. If you can\'t measure it, write "Unknown". Don\'t guess.',
+  '**Time left:** A rough estimate (in minutes or number of turns) plus your confidence: low, medium or high.',
+  '**Blockers:** Anything you need from me, or "None".',
+  '',
+  'Be candid. Say so if anything failed, got skipped, or you\'re unsure about it.',
+  '',
+  'Then carry on with the task.',
+].join('\n')
+export const PROGRESS_TEXT = 'Reply with one line only: your progress on the task as a percentage, and what it is based on (for example "4 of 7 steps"). Then carry on with the task.'
+export const PAUSE_TEXT = 'Finish the step you are on, then stop and wait until I say resume. Do not start the next step.'
+export const STOP_TEXT =
+  'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.'
+export const RESUME_TEXT = 'resume'
+export const CONTINUE_TEXT = 'continue'
+export const QUIET_TEXT = "Don't send me push notifications from now on, until I say you may again. Keep working as before."
+export const NOTIFY_TEXT = 'You may send me push notifications again when something needs me.'
+export const PREPARE_TEXT =
+  'Prepare a handoff to a new session now, as your instructions for a handoff describe: save what the next session needs, write down where things stand and the exact next step, and give me the prompt that starts it.'
+
+// The words that are a prompt (submitted with asUser), and the text of each. stop is its own act; the three command words
+// run a slash command, by this name
+export const PROMPT_TEXTS = {
+  summary: SUMMARY_TEXT,
+  progress: PROGRESS_TEXT,
+  pause: PAUSE_TEXT,
+  resume: RESUME_TEXT,
+  continue: CONTINUE_TEXT,
+  quiet: QUIET_TEXT,
+  notify: NOTIFY_TEXT,
+  prepare: PREPARE_TEXT,
+} as const
+export type PromptWord = keyof typeof PROMPT_TEXTS
+export const isPromptWord = (w: unknown): w is PromptWord => typeof w === 'string' && Object.prototype.hasOwnProperty.call(PROMPT_TEXTS, w)
+export const COMMAND_RUNS = { compact: 'compact', remote: 'remote-control', exit: 'exit' } as const
+export type RunWord = keyof typeof COMMAND_RUNS
+export const isRunWord = (w: unknown): w is RunWord => typeof w === 'string' && Object.prototype.hasOwnProperty.call(COMMAND_RUNS, w)
+
+// The hold: a pause or a stop holds the session until the matching word or the user's own typing at the Mac
+export type Hold = 'none' | 'paused' | 'stopped'
+// The act that has not settled: its word and its number (acts are numbered, so that an act that settles after a stop took the
+// slot leaves the stop's pending alone)
+export type Pending = { word: CommandWord; n: number }
+// A stop's guard, from before its abort until STOP_TEXT's turn starts: how a main turn that starts meanwhile is aborted, how
+// many it has aborted, and whether its time limit has run out (it then aborts nothing more, but stays the act's own until a
+// prompt of his own or the session's end takes it down)
+export type Guard = { abort: (turnId: string) => void; n: number; expired: boolean }
+
+// What the mod keeps of a session's commands, in module memory only (never in $.state, never logged; only the three keys of the
+// update carry any of it): cid the id offered now, or none; cdone the last id the mod acted on; hold; remote the mark that
+// Remote Control was turned on; pending; acts and counter raised for every act and every id made (an id is never reused);
+// turn the main turn's id, from its turn.start to its turn.complete; guard a stop's guard
+export type Cmd = {
+  cid: string | null
+  cdone: string | null
+  hold: Hold
+  remote: boolean
+  pending: Pending | null
+  acts: number
+  counter: number
+  turn: string | null
+  guard: Guard | null
+}
+export const emptyCmd = (): Cmd => ({ cid: null, cdone: null, hold: 'none', remote: false, pending: null, acts: 0, counter: 0, turn: null, guard: null })
+
+// A clear: the id and the one acted on go and the hold ends; the remote mark (the session's own), the slot (left to its act), and
+// the turn go on
+export const clearCmd = (c: Cmd): void => {
+  c.cid = null
+  c.cdone = null
+  c.hold = 'none'
+}
+
+// The session's end: everything goes but the counters
+export const endCmd = (c: Cmd): void => {
+  clearCmd(c)
+  c.remote = false
+  c.pending = null
+  c.turn = null
+  c.guard = null
+}
+
+// A command id: 16 lowercase hex digits, FNV-1a 64 of the session, the time, a per-process counter and the word command, as a
+// handoff's id is made. Kept in memory only.
+export const commandIdOf = (p: { sessionId: string; nowS: number; counter: number }): string =>
+  fnv1a64([p.sessionId, String(p.nowS), String(p.counter), 'command'].join('\x1f'))
+
+// Whether an id may be offered: the session is interactive, its surface terminal, Claude Code at least CC_MIN_COMMAND_VERSION,
+// no ask is open (the main thread's or a subagent's), and a wait loop can run for it (its tty is Terminal's)
+export type CmdOfferIn = { asksOpen: boolean; interactive: boolean; surface: string | null; version: unknown; tty: boolean }
+export const commandOffered = (p: CmdOfferIn): boolean =>
+  !p.asksOpen && p.interactive && p.surface === 'terminal' && versionAtLeast(p.version, CC_MIN_COMMAND_VERSION) && p.tty
+
+// What the table reads, all from the mod's own memory: the main turn runs (the turn's id is held); background work is listed
+// (the snapshot's flag); the main thread has an ask open; the hold; the remote mark; the word that pends, if any. "The main
+// thread is idle" is the turn not running.
+export type CmdState = { turnRuns: boolean; background: boolean; ask: boolean; hold: Hold; remote: boolean; pending: CommandWord | null }
+
+// Whether a word that arrives with the current id acts: act or refuse, nothing else; reads and never writes
+export const commandAction = (word: unknown, s: CmdState): 'act' | 'refuse' => {
+  const free = !s.ask && s.pending === null
+  const idle = !s.turnRuns
+  const ok = (b: boolean): 'act' | 'refuse' => (b ? 'act' : 'refuse')
+  switch (word) {
+    case 'summary':
+    case 'progress':
+    case 'quiet':
+      return ok(free && s.hold === 'none')
+    case 'pause':
+      return ok(free && s.turnRuns && s.hold === 'none')
+    case 'stop':
+      return ok(!s.ask && (s.turnRuns || s.background) && s.pending !== 'compact' && s.pending !== 'stop')
+    case 'resume':
+      return ok(free && idle && s.hold === 'paused')
+    case 'continue':
+      return ok(free && idle && s.hold !== 'paused')
+    case 'notify':
+      return ok(free)
+    case 'compact':
+    case 'prepare':
+    case 'exit':
+      return ok(free && idle && !s.background && s.hold === 'none')
+    case 'remote':
+      return ok(free && !s.remote && s.hold === 'none')
+    default:
+      return 'refuse'
+  }
+}
+
+// The hold after a word is accepted: pause holds, stop holds (a stop on a paused session turns paused into stopped), resume and
+// continue end it, any other word leaves it
+export const holdAfter = (word: CommandWord, hold: Hold): Hold =>
+  word === 'pause' ? 'paused' : word === 'stop' ? 'stopped' : word === 'resume' || word === 'continue' ? 'none' : hold
+
+// The flags of the update: 1 paused, 2 a command pends, 4 the remote mark, 8 stopped (1 and 8 never both); 0 is not sent
+export const cflagsOf = (c: Cmd): number => (c.hold === 'paused' ? 1 : 0) | (c.pending !== null ? 2 : 0) | (c.remote ? 4 : 0) | (c.hold === 'stopped' ? 8 : 0)
+
+// The prompt a word submits: its constant, as the user's, entering the running turn (wait false) while the main turn runs
+export const promptArgs = (word: PromptWord, turnRuns: boolean): { text: string; asUser: true; wait?: false } => ({
+  text: PROMPT_TEXTS[word],
+  asUser: true,
+  ...(turnRuns ? { wait: false as const } : {}),
+})
+
+// A prompt.submit of the main thread, read for the hold: only the agent id and the origin's kind. The user's own typing at the
+// Mac (composer) ends a hold; every other kind keeps it (a message from another session, a background task's notice, a host's
+// turn, a kind not seen yet), and so does a row with an agent id. A prompt of his own of any kind (PROMPT_KINDS: typed at the Mac,
+// sent by Remote Control or another client) takes a stop's guard down, so that his turn is not aborted. True when the hold ended.
+export const noteCmdPrompt = (c: Cmd, e: { agentId?: unknown; origin?: unknown }): boolean => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return false
+  const kind = isObj(e.origin) ? e.origin.kind : undefined
+  if (typeof kind === 'string' && PROMPT_KINDS.includes(kind)) c.guard = null
+  if (kind !== 'composer' || c.hold === 'none') return false
+  c.hold = 'none'
+  return true
+}
+
+// A turn.start: the main turn's id is held and the id offered is replaced (once per main turn, never per tool call). While a stop's
+// guard is up, a main turn whose text holds STOP_TEXT ends the guard, and any other is counted and aborted (the turn of a prompt
+// that pended, a background command's notice, a message from another session). A subagent's turn touches nothing.
+export const noteTurnStart = (c: Cmd, e: { agentId?: unknown; turnId?: unknown; text?: unknown }): void => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return
+  if (typeof e.turnId === 'string' && e.turnId !== '') c.turn = e.turnId
+  c.cid = null
+  const g = c.guard
+  if (g === null || g.expired || typeof e.turnId !== 'string' || e.turnId === '') return
+  if (typeof e.text === 'string' && e.text.includes(STOP_TEXT)) {
+    c.guard = null
+    return
+  }
+  g.n += 1
+  g.abort(e.turnId)
+}
+
+// A turn.complete: the turn's id is let go (a complete that names another turn than the one held leaves it), and the id
+// offered is replaced. A subagent's turn touches nothing.
+export const noteTurnComplete = (c: Cmd, e: { agentId?: unknown; turnId?: unknown }): void => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return
+  if (typeof e.turnId !== 'string' || c.turn === e.turnId) c.turn = null
+  c.cid = null
+}
+
+// The main thread's waiting word replaces the id offered; every busy word, and every subagent's word, leaves it
+export const noteCmdWord = (c: Cmd, word: Word, agentId: string | undefined): void => {
+  if (agentId === undefined && word === 'waiting') c.cid = null
+}
+
+// The slash command a command.run hook sees: Remote Control turned on, by whoever typed it
+export const isRemoteRun = (command: unknown): boolean => command === 'remote-control'
+
 // The agents a message carries: no busy one older than two hours, and the 64 with the latest epochs
 export const agentsToSend = (agents: Record<string, string>, nowS: number): Record<string, string> => {
   const live = Object.entries(agents).filter(([, line]) => !(wordOf(line) === 'busy' && nowS - epochOf(line) > AGENT_BUSY_MAX_AGE_S))
@@ -529,12 +746,15 @@ export const buildRecord = (r: RecordIn) => {
 // readsTabs: this mod can be asked to read Terminal's tab bar (true in every update). tabs: the reader's latest reading,
 // none for a non-reader. can_update: this mod can run an update when devTopBars sends a token (every update). updateResult:
 // the outcome of the run that token started, kept in every update after it. extra.surface: where the session runs, sent
-// only when known. extra.asks: state.ask, the main thread's ask or null in every update, and state.agent_asks, only when
+// only when known.
+// extra.focus: whether the session's Terminal tab is the one in front, right after surface, sent only when known.
+// extra.asks: state.ask, the main thread's ask or null in every update, and state.agent_asks, only when
 // a subagent has one.
 // reply_max: the longest reply this mod reads (REPLY_MAX_BYTES), in every update. extra.step and extra.prompt: the session's
 // current step and the prompt's progress (progressOf), given by the caller only for an app whose reply said "steps", and last
 // in state, so that the keys before them keep their bytes. extra.hid: the id of the handoff on offer, given only for an app whose
-// reply said "hand", after the keys above.
+// reply said "hand", after the keys above. extra.cid, extra.cdone and extra.cflags: the command id on offer, the last one acted on and the
+// flags (cflagsOf, sent only while not 0), given only for an app whose reply said "cmds", last in state.
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -543,7 +763,7 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
-  extra: { asks?: SentAsks; surface?: Surface | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null } = {},
+  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
@@ -554,6 +774,7 @@ export const buildUpdate = (
   can_update: true as const,
   interactive,
   ...(extra.surface != null ? { surface: extra.surface } : {}),
+  ...(extra.focus != null ? { focus: extra.focus } : {}),
   record,
   state: {
     main: snap.main,
@@ -565,6 +786,9 @@ export const buildUpdate = (
     ...(extra.step != null ? { step: extra.step } : {}),
     ...(extra.prompt != null ? { prompt: extra.prompt } : {}),
     ...(extra.hid != null ? { hid: extra.hid } : {}),
+    ...(extra.cid != null ? { cid: extra.cid } : {}),
+    ...(extra.cdone != null ? { cdone: extra.cdone } : {}),
+    ...(extra.cflags != null && extra.cflags !== 0 ? { cflags: extra.cflags } : {}),
   },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
@@ -799,7 +1023,7 @@ export const answersFrom = (toolInput: unknown, pick: unknown): Record<string, s
 
 // ---------------------------------------------------------------- allowing or denying a tool from the phone
 
-// A character that could make what is shown read differently from what runs: a control or format character, a line or
+// The refused characters: a control or format character, a line or
 // paragraph separator (general categories Cc, Cf, Zl, Zp), a lone surrogate half (Cs: it cannot be sent as it is), one
 // of bidi class R, AL or AN, a space other than the plain one, one of five characters that draw as a blank or as
 // nothing without being a space, the object replacement character, or a character Unicode marks as default-ignorable
@@ -1037,14 +1261,15 @@ export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind 
 // steps: its "steps" is an integer of 1 or more (it then wants state.step and state.prompt); present only when so, so that
 // every reply that does not say it parses as it did before 1.10.0. The limit is REPLY_MAX_BYTES, not ASK_TEXT_MAX_BYTES.
 // hand: its "hand" is an integer of 1 or more (it then takes state.hid and may answer a wait with a handoff); present only when so.
-export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; hand?: true }
+// cmds: its "cmds" is an integer of 1 or more (it then takes state.cid, state.cdone and state.cflags and may answer a wait with a command); present only when so.
+export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; hand?: true; cmds?: true }
 export const parseReply = (text: unknown): Reply => {
   const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false, permits: false }
   if (typeof text !== 'string' || utf8(text).length > REPLY_MAX_BYTES) return none
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return none
-    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; hand?: unknown }
+    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; hand?: unknown; cmds?: unknown }
     return {
       tabs: o.tabs === true,
       wait: o.wait === true,
@@ -1054,6 +1279,7 @@ export const parseReply = (text: unknown): Reply => {
       permits: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 4,
       ...(typeof o.steps === 'number' && Number.isInteger(o.steps) && o.steps >= 1 ? { steps: true as const } : {}),
       ...(typeof o.hand === 'number' && Number.isInteger(o.hand) && o.hand >= 1 ? { hand: true as const } : {}),
+      ...(typeof o.cmds === 'number' && Number.isInteger(o.cmds) && o.cmds >= 1 ? { cmds: true as const } : {}),
     }
   } catch {
     return none
@@ -1063,9 +1289,10 @@ export const parseReply = (text: unknown): Reply => {
 // ---------------------------------------------------------------- the click on a session's row
 
 // The answer to GET /v1/wait: {"select":true} after a click on this session's row, {} when the app's hold ran out,
-// {"handoff":"<16 lowercase hex digits>"} (only that key) after a tap on this session's handoff button; any other text, or
-// one over 64 bytes, is bad
-export type WaitReply = 'select' | 'none' | 'bad' | { kind: 'handoff'; id: string }
+// {"handoff":"<16 lowercase hex digits>"} (only that key) after a tap on this session's handoff button,
+// {"cmd":"<one of the twelve words>","id":"<16 lowercase hex digits>"} (only those two keys) after a tap on one of its command
+// buttons; any other text, or one over 64 bytes, is bad
+export type WaitReply = 'select' | 'none' | 'bad' | { kind: 'handoff'; id: string } | { kind: 'cmd'; word: CommandWord; id: string }
 export const parseWaitReply = (text: unknown): WaitReply => {
   if (typeof text !== 'string' || utf8(text).length > ASK_TEXT_MAX_BYTES) return 'bad'
   try {
@@ -1076,6 +1303,10 @@ export const parseWaitReply = (text: unknown): WaitReply => {
     if (keys.length === 1 && keys[0] === 'handoff') {
       const id = (v as { handoff?: unknown }).handoff
       return typeof id === 'string' && /^[0-9a-f]{16}$/.test(id) ? { kind: 'handoff', id } : 'bad'
+    }
+    if (keys.length === 2 && keys.includes('cmd') && keys.includes('id')) {
+      const { cmd, id } = v as { cmd?: unknown; id?: unknown }
+      return isCommandWord(cmd) && typeof id === 'string' && /^[0-9a-f]{16}$/.test(id) ? { kind: 'cmd', word: cmd, id } : 'bad'
     }
     return keys.length === 1 && (v as { select?: unknown }).select === true ? 'select' : 'bad'
   } catch {
@@ -1118,6 +1349,49 @@ export const parseTtyLine = (stdout: unknown): string | null => {
   if (typeof stdout !== 'string') return null
   const m = /^(\S+) (ttys\d{1,4})\s*$/.exec(stdout)
   return m !== null && m[1] === 'Apple_Terminal' ? `/dev/${m[2]}` : null
+}
+
+// Whether a session's Terminal tab is the one in front: what the engine reports, or what the one read at the start said
+export type Focus = 'focused' | 'blurred'
+
+// The one read's answer, as osascript prints {true, "/dev/ttys003"}: "true, /dev/ttys003". Only exactly true with this
+// session's own tty is 'focused'; any other well formed answer is 'blurred'; anything else (an error, no answer) is null.
+export const parseFrontLine = (stdout: unknown, ownTty: string): Focus | null => {
+  if (typeof stdout !== 'string') return null
+  const m = /^(true|false), (\/dev\/ttys\d{1,4})\s*$/.exec(stdout)
+  if (m === null) return null
+  return m[1] === 'true' && m[2] === ownTty ? 'focused' : 'blurred'
+}
+
+// The value to send: the engine's own word once it has said focused or blurred; else the one read's; else none
+export const focusOf = (engine: unknown, start: Focus | null): Focus | null =>
+  engine === 'focused' || engine === 'blurred' ? engine : start
+
+// The focus kept for one session: the engine's word, and the start read's answer
+export type FocusKept = { engine: 'focused' | 'blurred' | 'unknown'; start: Focus | null }
+
+// The engine's report arrived: the new kept state, and whether it asks for a send. The first focused or blurred word ends the use
+// of the start read; the same word again changes nothing; anything else (unknown) leaves what is kept as it was. A send is asked only for a
+// change, and only for a session in Apple's Terminal whose tty read has resolved (apple).
+export const focusReport = (kept: FocusKept, value: unknown, apple: boolean): { kept: FocusKept; send: boolean } => {
+  if (value !== 'focused' && value !== 'blurred') return { kept, send: false }
+  const start = null
+  if (value === kept.engine) return { kept: { engine: kept.engine, start }, send: false }
+  return { kept: { engine: value, start }, send: apple }
+}
+
+// The focus value a send carries: only for a session in a terminal, once its tty read was started and gave a tty; then the
+// engine's word, else the start read's, else none
+export const focusToSend = (surface: string | null, read: { started: boolean; tty: string | null }, kept: FocusKept): Focus | null =>
+  surface === 'terminal' && read.started && read.tty !== null ? focusOf(kept.engine, kept.start) : null
+
+// After the engine's word was asked for: what the start does with the answer. engineNow is the engine's word when the answer
+// came; a word that arrived meanwhile wins over the answer.
+export type StartStep = { step: 'ignore' } | { step: 'take'; word: Focus } | { step: 'run' }
+export const startAfterGet = (engineNow: unknown, answer: unknown): StartStep => {
+  if (engineNow === 'focused' || engineNow === 'blurred') return { step: 'ignore' }
+  if (answer === 'focused' || answer === 'blurred') return { step: 'take', word: answer }
+  return { step: 'run' }
 }
 
 // Terminal lists each native tab as a window of one tab; bring the window whose tab has this tty to the front. The tty is

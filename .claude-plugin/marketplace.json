@@ -6,7 +6,7 @@
     {
       "name": "usage-feed",
       "source": "./plugins/usage-feed",
-      "description": "Sends your Claude Code plan usage and each session's state to devTopBars, over a socket on your Mac."
+      "description": "Sends your Claude Code plan usage and each session's state to devTopBars, over a socket on your Mac; when you switch it on there, it also acts on the answers and commands you send from your iPhone."
     }
   ]
 }

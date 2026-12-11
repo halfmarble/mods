@@ -1,7 +1,7 @@
 {
   "name": "usage-feed",
-  "version": "1.12.0",
-  "description": "Sends your Claude Code plan usage and each session's state to devTopBars, over a socket on your Mac.",
+  "version": "1.14.0",
+  "description": "Sends your Claude Code plan usage and each session's state to devTopBars, over a socket on your Mac; when you switch it on there, it also acts on the answers and commands you send from your iPhone.",
   "author": { "name": "Halfmarble LLC" },
   "license": "MIT",
   "types": "./types/index.d.ts",

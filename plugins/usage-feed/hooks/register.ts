@@ -2,7 +2,9 @@
 // devTopBars over a Unix socket inside devTopBars' own folder. Every hook observes: it records what it saw and returns
 // what the hooks beneath returned; the one exception is classic.PermissionRequest, which may answer a main-thread
 // AskUserQuestion with the option numbers devTopBars brings from the phone, or allow or deny a main-thread request of a
-// listed tool with the yes or no it brings (the wait loop in that hook). The classic
+// listed tool with the yes or no it brings (the wait loop in that hook). A word devTopBars brings to the parked wait (a handoff's
+// id, or a command's word and id, runHandoff and runCommand) makes the mod act on that session as the user's, with constants of
+// its own and nothing from the reply. The classic
 // hooks carry a `.catch` that only passes the event on, so one that fails (or overruns its time) leaves the event as the
 // hooks beneath made it; the others are not gating.
 // `$` is used only as `$.noun.method(...)` at a call site in the answering code: Claude Code 2.1.337 refused a module that
@@ -11,11 +13,16 @@ import type { Register, EngineInterface } from 'claude-code'
 import type { Readings, UsageFeedSnap } from '../types'
 import {
   ANSWER_FETCH_TIMEOUT_MS,
+  COMMAND_RUNS,
+  FRONT_ARGV,
   HANDOFF_GO_TEXT,
   HEARTBEAT_MS,
   PERMIT_DENY_MESSAGE,
   SELECT_TIMEOUT_MS,
   SEND_TIMEOUT_MS,
+  STOP_TEXT,
+  STOP_WAIT_MS,
+  STOP_WAIT_ROUNDS,
   TABS_MS,
   TABS_READ_TIMEOUT_MS,
   TABS_SCRIPT,
@@ -30,11 +37,17 @@ import {
   WIRE_FULL,
   WIRE_LEGACY,
   WIRE_PERMITS,
+  type CmdState,
+  type CommandWord,
+  type Cmd,
+  type Focus,
+  type Guard,
   type Hand,
   type Permit,
   type Progress,
   type Row,
   type Tabs,
+  type Update,
   type UpdateResult,
   type WaitReply,
   afterClear,
@@ -54,40 +67,60 @@ import {
   candidateIds,
   classifyExit,
   classifyReject,
+  cflagsOf,
   clearAll,
+  clearCmd,
   clearHand,
   clearUnasked,
   closeCall,
+  commandAction,
+  commandIdOf,
+  commandOffered,
+  emptyCmd,
   emptyHand,
   emptyProgress,
   emptySnap,
+  endCmd,
   hasBackground,
   handAtStop,
   handoffIdOf,
   handoffOffer,
   hasLongQuestion,
+  holdAfter,
+  isPromptWord,
+  isRemoteRun,
+  isRunWord,
   keepMonitorId,
   monitorTaskId,
   nextReadings,
   nextTabs,
   noteAgentStart,
   noteAgentStop,
+  noteCmdPrompt,
+  noteCmdWord,
   noteHandRow,
   noteHandWord,
   noteRow,
   noteSnap,
+  noteTurnComplete,
+  noteTurnStart,
   readingsOf,
   sameReadings,
   restedAtLastSnap,
   marketplaceFailure,
   parseAnswerReply,
   parseReply,
+  focusReport,
+  focusToSend,
+  startAfterGet,
+  parseFrontLine,
   parseTtyLine,
   parseWaitReply,
   parseUpdateJson,
   permitKey,
   permitOf,
   progressOf,
+  promptArgs,
   pruneAsks,
   queuedMark,
   removeLoop,
@@ -114,7 +147,8 @@ type Answering = { id: string; stopped: boolean; polled: Set<string>; kind: 'que
 // permits: {"asks":4} or more, so it also takes a permit's text, folder and id and serves its answer
 // steps: it said {"steps":1} or more, so it wants state.step and state.prompt (independent of its asks level)
 // hand: it said {"hand":1} or more, so it takes state.hid and may answer a wait with a handoff
-type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; hand?: boolean }
+// cmds: it said {"cmds":1} or more, so it takes state.cid, state.cdone and state.cflags and may answer a wait with a command
+type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; hand?: boolean; cmds?: boolean }
 
 const agentOf = (e: unknown): string | undefined => {
   const a = (e as { agent_id?: unknown }).agent_id
@@ -143,6 +177,14 @@ const handStopStep = (ctx: Ctx, text: unknown, sessionId: string): Step => (snap
 // changes nothing in the snapshot. A word of a subagent is not noted.
 const handWordStep = (ctx: Ctx, agentId: string | undefined, word: Word): Step => snap => {
   if (agentId === undefined) noteHandWord(ctx.hand, word, snap.handoff === true)
+  return null
+}
+
+// The main thread's waiting word replaces the command id on offer (noteCmdWord); it changes nothing in the snapshot. A busy word,
+// and a word of a subagent, leave the id: it is replaced once per main turn (turn.start, turn.complete) and at a question, never
+// per tool call.
+const cmdWordStep = (ctx: Ctx, agentId: string | undefined, word: Word): Step => () => {
+  noteCmdWord(ctx.cmd, word, agentId)
   return null
 }
 
@@ -220,12 +262,18 @@ type Ctx = {
   // steps: the apps whose latest 200 reply said {"steps":1} or more: only they get state.step and state.prompt, and while the set
   // is empty the mod keeps nothing of a row's message (the rest of Progress is emptied by clearUnasked)
   // hands: the apps whose latest 200 reply said {"hand":1} or more: only they get state.hid
-  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; hands: Set<string>; failedAt: Map<string, number> }
+  // cmds: the apps whose latest 200 reply said {"cmds":1} or more: only they get state.cid, state.cdone and state.cflags
+  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; hands: Set<string>; cmds: Set<string>; failedAt: Map<string, number> }
   // The update devTopBars asks for: one run at a time, each token once, the outcome kept for every later message
   update: { busy: boolean; done: Set<string>; result: UpdateResult | null }
   // A click on this session's row in devTopBars' panel: its tty (a promise, started on the first send that needs it; null
   // where there is none to use), one wait loop per app, when each last failed, and whether a select runs. Kept in module memory, never in $.state.
   wait: { tty: Promise<string | null> | null; loops: Map<string, boolean>; failedAt: Map<string, number>; selecting: boolean }
+  // Whether this session's Terminal tab is the one in front. engine: the last word of Claude Code's own report (a state.set of
+  // the engine's focus), 'unknown' until it says. start: the one read of Terminal made after an app first answers, used only
+  // until the engine says focused or blurred. begun: that start has been taken up once in this load of the module. Kept in
+  // module memory, never in $.state, never logged.
+  focus: { engine: 'focused' | 'blurred' | 'unknown'; start: Focus | null; begun: boolean; apple: boolean }
   // The task ids the Monitor tool returned in this process (monitorTaskId), so a Stop counts those tasks and no plugin's
   // own monitors. Kept in module memory, never in $.state, never sent or logged; a reload of the mod forgets them.
   monitorIds: Set<string>
@@ -249,6 +297,9 @@ type Ctx = {
   // What the mod keeps of a session's handoffs: the id on offer, the mark that the user's hook queued one, the notes of whose turn
   // it is. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
   hand: Hand
+  // What the mod keeps of a session's commands from the phone: the id on offer, the last one acted on, the hold, the remote mark,
+  // the act that pends, the main turn's id. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
+  cmd: Cmd
   // The engine's clock less this process's: the session.append hook calls no `$`, so it tells the time by Date.now() plus this,
   // which the hooks and sends that read $.clock.now() set (the two agree to the millisecond outside a test)
   skewMs: number
@@ -344,6 +395,7 @@ const post = async ($: EngineInterface, home: string, bundleId: string, text: st
             permits: reply?.permits === true,
             ...(reply?.steps === true ? { steps: true } : {}),
             ...(reply?.hand === true ? { hand: true } : {}),
+            ...(reply?.cmds === true ? { cmds: true } : {}),
             ...(reply?.update != null ? { update: reply.update } : {}),
           }
         },
@@ -405,6 +457,55 @@ const runSelect = async ($: EngineInterface, ctx: Ctx, tty: string): Promise<voi
     // nothing to do: the click selected nothing
   } finally {
     w.selecting = false
+  }
+}
+
+// The engine's report of the tab's focus arrived: kept as one word; the first word that says focused or blurred ends the use of
+// the start read. A change of the word asks for a send, for a session in Apple's Terminal only (once its tty read has resolved). Nothing is logged.
+const noteFocus = ($: EngineInterface, ctx: Ctx, value: unknown): void => {
+  const f = ctx.focus
+  const r = focusReport({ engine: f.engine, start: f.start }, value, f.apple)
+  f.engine = r.kept.engine
+  f.start = r.kept.start
+  if (r.send) kick($, ctx)
+}
+
+// Once in a load of the module, after an app first answers a session in a terminal: the tty read (shared with the click's), and
+// only for Apple's Terminal (the tty is known) the engine's word and, when that is not yet focused or blurred, one read of which
+// tab is in front. A failed read leaves no word; a word that arrives sends once.
+const startFocus = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
+  try {
+    const tty = await (ctx.wait.tty ??= readTty($))
+    ctx.focus.apple = tty !== null
+    if (tty === null || ctx.closed) return
+    const f = ctx.focus
+    if (f.engine !== 'unknown') {
+      f.start = null
+      kick($, ctx)
+      return
+    }
+    let answer: unknown
+    try {
+      answer = (await $.state.get({ plugin: 'engine', key: 'focus' })).value
+    } catch {
+      answer = undefined
+    }
+    // a word that arrived while the get was pending wins over its answer
+    const step = startAfterGet(f.engine, answer)
+    if (step.step === 'ignore') return
+    if (step.step === 'take') {
+      f.engine = step.word
+      f.start = null
+      kick($, ctx)
+      return
+    }
+    const res = await $.process.run(FRONT_ARGV, { timeoutMs: TTY_READ_TIMEOUT_MS })
+    const word = res.exitCode === 0 ? parseFrontLine(res.stdout, tty) : null
+    if (word === null || ctx.closed || f.engine !== 'unknown') return
+    f.start = word
+    kick($, ctx)
+  } catch {
+    // no word from the start read: nothing is sent until the engine reports a change
   }
 }
 
@@ -476,6 +577,150 @@ const offerNow = (ctx: Ctx, snap: UsageFeedSnap, nowS: number, id: string): bool
   })
 }
 
+// A change of what a command's update carries (the hold, the remote mark): sent at once, but only where an app takes commands,
+// so that an app that does not gets no more updates than before
+const kickCmds = ($: EngineInterface, ctx: Ctx): void => {
+  if (ctx.wire.cmds.size > 0) kick($, ctx)
+}
+
+// The time ms from now, as a promise
+const pause = ($: EngineInterface, ms: number): Promise<void> =>
+  new Promise<void>(resolve => {
+    $.clock.after(ms, () => resolve())
+  })
+
+// A stop's act, after its serial section (runCommand). A guard goes up first (noteTurnStart): until STOP_TEXT's own turn starts,
+// or its submit settles, or a prompt of his own comes (noteCmdPrompt), every main turn that starts with other text is aborted:
+// the turn of a prompt of the mod's own that pended, and the turn a background command's notice starts (an abort moves a running
+// command to the background, and when that command ends soon after, its notice starts a new turn in which the model carries on).
+// Then the main turn is aborted if one ran (the id the section read), and the stop waits in spans of STOP_WAIT_MS, at most
+// STOP_WAIT_ROUNDS: after each, a main turn still held (one whose turn.complete has not come, as when a guard's abort did not take)
+// is aborted again, awaited, and another span follows; a span with no turn started and none held ends the wait. STOP_TEXT then
+// goes as the user's, with the default wait. With no main turn (background work only) STOP_TEXT goes at once. A guard taken down
+// before then by a prompt of his own or the session's end sends no STOP_TEXT: he has taken the session over. The guard stays up
+// at most twice STOP_WAIT_ROUNDS spans from when it goes up, so an abort or a submit that never settles cannot hold it: the limit
+// marks it expired, which ends the wait and its aborts, while a prompt of his own or the session's end can still take it down
+// and so hold STOP_TEXT back. An abort that rejects goes on: the
+// turn may have ended by itself, and the stop prompt is still wanted. The guard's own aborts are not awaited; one that rejects is
+// let go (the next span's check catches a turn it left running).
+const stopAct = async ($: EngineInterface, ctx: Ctx, turn: string | null): Promise<void> => {
+  const c = ctx.cmd
+  const guard: Guard = {
+    abort: turnId => {
+      void Promise.resolve()
+        .then(() => $.turn.abort({ turnId }))
+        .catch(() => undefined)
+    },
+    n: 0,
+    expired: false,
+  }
+  c.guard = guard
+  const limit = $.clock.after(2 * STOP_WAIT_MS * STOP_WAIT_ROUNDS, () => {
+    guard.expired = true
+  })
+  try {
+    if (turn !== null) {
+      try {
+        await $.turn.abort({ turnId: turn })
+      } catch {
+        // the turn may have ended already
+      }
+      for (let round = 0; round < STOP_WAIT_ROUNDS; round += 1) {
+        const seen = guard.n
+        await pause($, STOP_WAIT_MS)
+        if (c.guard !== guard || guard.expired) break
+        const held = c.turn
+        if (held === null && guard.n === seen) break
+        if (held !== null) {
+          try {
+            await $.turn.abort({ turnId: held })
+          } catch {
+            // as above
+          }
+        }
+      }
+    }
+    if (c.guard !== guard) return
+    await $.prompt.submit({ text: STOP_TEXT, asUser: true })
+  } finally {
+    limit.cancel()
+    if (c.guard === guard) c.guard = null
+  }
+}
+
+// A tap on the phone's command button reached this session's wait loop with a word and an id. In the one-at-a-time section, in
+// this order and awaiting only the reads: an id that is not the one held ends here (nothing changes, nothing is sent); else the id
+// is spent (the next is made at the next send); the word is looked up in the table (commandAction) and, if it refuses, a send
+// follows and that is all; if it acts, the act gets a number and the slot, the id is kept as the one acted on (cdone), the hold
+// is set as the word says (set here, not in the act, so that a stop that comes meanwhile cannot be turned back), and a send
+// follows, carrying the new id, the flags and cdone. The act itself runs after the section, not awaited by the wait loop:
+// a prompt (the word's constant, as the user's, entering the turn while one runs), a slash command, or a stop (stopAct). When it
+// settles, resolved or rejected, the slot is cleared in a section of its own, but only while it still holds that act's number;
+// a rejected act is not retried, and nothing is logged. A remote command that resolved sets the remote mark.
+const runCommand = async ($: EngineInterface, ctx: Ctx, word: CommandWord, id: string): Promise<void> => {
+  if (ctx.closed) return
+  const c = ctx.cmd
+  let act: { n: number; turn: string | null } | null
+  try {
+    act = await serial(ctx, async () => {
+      const snap = await getSnap($, ctx)
+      const nowS = Math.floor(learnClock(ctx, await $.clock.now()) / 1000)
+      if (c.cid === null || c.cid !== id) return null
+      c.cid = null
+      const state: CmdState = {
+        turnRuns: c.turn !== null,
+        background: snap.background === true,
+        ask: asksToSend(ctx.asks, snap, nowS).main !== null,
+        hold: c.hold,
+        remote: c.remote,
+        pending: c.pending?.word ?? null,
+      }
+      if (commandAction(word, state) !== 'act') {
+        kick($, ctx)
+        return null
+      }
+      const n = (c.acts += 1)
+      c.pending = { word, n }
+      c.cdone = id
+      c.hold = holdAfter(word, c.hold)
+      kick($, ctx)
+      return { n, turn: c.turn }
+    })
+  } catch {
+    return
+  }
+  if (act === null) return
+  const mine = act
+  let remoteOn = false
+  try {
+    if (word === 'stop') await stopAct($, ctx, mine.turn)
+    else if (isPromptWord(word)) await $.prompt.submit(promptArgs(word, mine.turn !== null))
+    else if (isRunWord(word)) {
+      await $.command.run({ command: COMMAND_RUNS[word] })
+      remoteOn = word === 'remote'
+    }
+  } catch {
+    // a rejected act is not retried
+  }
+  try {
+    const changed = await serial(ctx, async () => {
+      let did = false
+      if (remoteOn && !c.remote) {
+        c.remote = true
+        did = true
+      }
+      if (c.pending !== null && c.pending.n === mine.n) {
+        c.pending = null
+        did = true
+      }
+      return did
+    })
+    if (changed) kick($, ctx)
+  } catch {
+    // the next change or heartbeat sends
+  }
+}
+
 // Wait on one app for a click on this session's row, one GET after another, run off the send's path, never awaited and
 // never rejecting. A refusal, a non-200 or no answer ends it, and so does an {} that came back at once (an app that
 // does not hold it); it starts again only from a later reply with "wait":true, 10 s after the failure at the earliest.
@@ -491,7 +736,10 @@ const waitLoop = async ($: EngineInterface, ctx: Ctx, home: string, id: string, 
         break
       }
       if (answer === 'select') void runSelect($, ctx, tty)
-      else if (typeof answer === 'object') void runHandoff($, ctx, answer.id)
+      else if (typeof answer === 'object') {
+        if (answer.kind === 'cmd') void runCommand($, ctx, answer.word, answer.id)
+        else void runHandoff($, ctx, answer.id)
+      }
     }
   } catch {
     // the next reply with "wait":true tries again
@@ -545,29 +793,30 @@ const wireKindOf = (ctx: Ctx, id: string): WireKind => {
 }
 
 // Each app gets the text for its own wire: textFor is called at most once per wire and per answer of whether the app asks for
-// the step and of whether it takes the handoff's id, so at most sixteen texts are built.
+// the step, of whether it takes the handoff's id and of whether it takes commands, so at most thirty-two texts are built.
 // kinds: each candidate's wire, when the caller has read them already (sendUpdate, which notes what it sent in full)
 const sendAll = async (
   $: EngineInterface,
   ctx: Ctx,
-  textFor: (kind: WireKind, steps: boolean, hand: boolean) => string,
+  textFor: (kind: WireKind, steps: boolean, hand: boolean, cmds: boolean) => string,
   kinds: WireKind[] = ctx.candidates.map(id => wireKindOf(ctx, id)),
   steps: boolean[] = ctx.candidates.map(id => ctx.wire.steps.has(id)),
   hands: boolean[] = ctx.candidates.map(id => ctx.wire.hands.has(id)),
+  cmds: boolean[] = ctx.candidates.map(id => ctx.wire.cmds.has(id)),
 ): Promise<Result[]> => {
   const home = await $.env.get('HOME')
   if (typeof home !== 'string' || home === '') return []
   const texts = new Map<string, string>()
-  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean): string => {
-    const key = `${kind}:${withSteps}:${withHand}`
+  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean, withCmds: boolean): string => {
+    const key = `${kind}:${withSteps}:${withHand}:${withCmds}`
     let t = texts.get(key)
     if (t === undefined) {
-      t = textFor(kind, withSteps, withHand)
+      t = textFor(kind, withSteps, withHand, withCmds)
       texts.set(key, t)
     }
     return t
   }
-  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true))))
+  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true, cmds[i] === true))))
 }
 
 // What each app's reply to a send says about its wire: full only after a 200 that said {"asks":2} or more, answers only
@@ -576,8 +825,10 @@ const sendAll = async (
 // answers also leaves the apps a wait polls (answer.polled); a send with no such reply at all leaves it there.
 // permits only after a 200 that said {"asks":4} or more; an app whose 200 reply does not say so leaves the apps a
 // permit's wait polls.
-const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: number): { full: boolean; answers: boolean; permits: boolean } => {
+// cmds: the id, cdone and the flags go only to an app whose reply says it takes them; it also returns whether an app has just said so.
+const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: number): { full: boolean; answers: boolean; permits: boolean; cmds: boolean } => {
   let flipped = false
+  let cmdsFlipped = false
   let answersFlipped = false
   let permitsFlipped = false
   ctx.candidates.forEach((id, i) => {
@@ -591,6 +842,13 @@ const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: numb
     // The handoff's id is sent only to an app whose reply says it takes it
     if (r.status === 200 && r.hand === true) ctx.wire.hands.add(id)
     else ctx.wire.hands.delete(id)
+    // The command id is sent only to an app whose reply says it takes it
+    if (r.status === 200 && r.cmds === true) {
+      if (!ctx.wire.cmds.has(id)) {
+        ctx.wire.cmds.add(id)
+        cmdsFlipped = true
+      }
+    } else ctx.wire.cmds.delete(id)
     if (answers) {
       if (!ctx.wire.answers.has(id)) {
         ctx.wire.answers.add(id)
@@ -622,7 +880,7 @@ const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: numb
       if (sentFull[i] === true) ctx.wire.failedAt.set(id, nowMs)
     }
   })
-  return { full: flipped, answers: answersFlipped, permits: permitsFlipped }
+  return { full: flipped, answers: answersFlipped, permits: permitsFlipped, cmds: cmdsFlipped }
 }
 
 // Every update says reads_tabs: the host refuses a hooks module that reads $.process.run as a value ("hooks module did
@@ -762,34 +1020,47 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   ctx.run = { surface, version }
   // The handoff's id is offered while the snapshot, the session and the tty allow it (handoffOffer). The tty is read once, and
   // only where an id is held.
+  // Whether this tab is the one in front: only for Apple's Terminal (the tty read, started by startFocus, says so), and only
+  // once that read has been started
+  const focus = focusToSend(surface, { started: ctx.wait.tty !== null, tty: ctx.wait.tty !== null ? await ctx.wait.tty : null }, ctx.focus)
   const ttyOk = ctx.hand.id !== null && snap.handoff === true && (await (ctx.wait.tty ??= readTty($))) !== null
   const hid =
     handoffOffer({ id: ctx.hand.id, snap, asksOpen: sentAsks.main !== null || Object.keys(sentAsks.agents).length > 0, interactive, surface, version, tty: ttyOk }) ? ctx.hand.id : null
-  const built = buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, {
-    asks: sentAsks,
-    surface,
-  })
+  // The command id: made here, when it is offered and none is held (the session is interactive, in a terminal, Claude Code 2.1.341
+  // or later, Terminal's tty, no ask open, and an app takes commands), and none while any of that does not hold. Nothing is awaited
+  // from the check to the body, so that no replacement slips in between. Whatever replaces it (a turn's start or end, a question,
+  // a clear, a tap) leaves none, and the send that follows makes the next.
+  const cmdTty = ctx.wire.cmds.size > 0 && (await (ctx.wait.tty ??= readTty($))) !== null
+  // The asks as they stand now (the awaits above let a question open), read from the latest snapshot
+  const asksNow = asksToSend(ctx.asks, ctx.snap ?? snap, nowS)
+  const cmdOffered =
+    cmdTty && commandOffered({ asksOpen: asksNow.main !== null || Object.keys(asksNow.agents).length > 0, interactive, surface, version, tty: cmdTty })
+  if (!cmdOffered) ctx.cmd.cid = null
+  else ctx.cmd.cid ??= commandIdOf({ sessionId, nowS, counter: (ctx.cmd.counter += 1) })
+  const cid = ctx.cmd.cid
+  const cdone = ctx.cmd.cdone
+  const cflags = cflagsOf(ctx.cmd)
   // The step and the prompt's progress, for the apps whose reply said "steps"; none are worked out while none asks
   const progress = asked(ctx) ? progressOf(ctx.pp, snap, nowS) : { step: null, prompt: null }
-  const builtWithSteps = buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, {
-    asks: sentAsks,
-    surface,
-    step: progress.step,
-    prompt: progress.prompt,
-  })
-  // The same two with the handoff's id, for the apps whose reply said "hand"; none is built while no id is offered
-  const builtHid =
-    hid === null ? built : buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, { asks: sentAsks, surface, hid })
-  const builtWithStepsHid =
-    hid === null
-      ? builtWithSteps
-      : buildUpdate(snap, interactive, record, nowS, READS_TABS, ctx.reader.asked ? ctx.reader.tabs : null, ctx.update.result, {
-          asks: sentAsks,
-          surface,
-          step: progress.step,
-          prompt: progress.prompt,
-          hid,
-        })
+  // Each body is built once per answer of whether the app asks for the step, takes the handoff's id and takes commands
+  const tabs = ctx.reader.asked ? ctx.reader.tabs : null
+  const built = new Map<string, Update>()
+  const buildFor = (withSteps: boolean, withHand: boolean, withCmds: boolean): Update => {
+    const key = `${withSteps}:${withHand}:${withCmds}`
+    let u = built.get(key)
+    if (u === undefined) {
+      u = buildUpdate(snap, interactive, record, nowS, READS_TABS, tabs, ctx.update.result, {
+        asks: sentAsks,
+        surface,
+        focus,
+        ...(withSteps ? { step: progress.step, prompt: progress.prompt } : {}),
+        ...(withHand && hid !== null ? { hid } : {}),
+        ...(withCmds ? { cid, cdone, cflags } : {}),
+      })
+      built.set(key, u)
+    }
+    return u
+  }
   // Each app gets the text for its wire (updateText): full question text only after its reply said it takes it
   let dropped = false
   const kinds = ctx.candidates.map(id => wireKindOf(ctx, id))
@@ -797,9 +1068,8 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const results = await sendAll(
     $,
     ctx,
-    (kind, withSteps, withHand) => {
-      const u = withHand && hid !== null ? (withSteps ? builtWithStepsHid : builtHid) : withSteps ? builtWithSteps : built
-      const t = updateText(u, kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
+    (kind, withSteps, withHand, withCmds) => {
+      const t = updateText(buildFor(withSteps, withHand, withCmds), kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
       dropped = dropped || t.droppedTabs
       return t.text
     },
@@ -815,7 +1085,8 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   if (
     (learned.full && hasLongQuestion(sentAsks)) ||
     (learned.answers && sentAsks.main?.kind === 'question' && sentAsks.main.id !== undefined) ||
-    (learned.permits && sentAsks.main?.kind === 'permission' && sentAsks.main.id !== undefined)
+    (learned.permits && sentAsks.main?.kind === 'permission' && sentAsks.main.id !== undefined) ||
+    learned.cmds
   )
     kick($, ctx)
   // The ask is the latest send's: true when any candidate's 200 said so, false after a send in which none did
@@ -823,6 +1094,11 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const token = results.find(x => x.update !== undefined)?.update
   if (token !== undefined) void runUpdate($, ctx, token)
   void startWaits($, ctx, results)
+  // The first answer of an app to a session in a terminal: the start of the tab-in-front word, once in a load of the module
+  if (surface === 'terminal' && !ctx.focus.begun && results.some(x => x.status === 200)) {
+    ctx.focus.begun = true
+    void startFocus($, ctx)
+  }
 }
 
 // One request in flight at most; a change during it is sent once more after it, as the latest snapshot
@@ -888,7 +1164,8 @@ export const register: Register = (on, options) => {
     tabsDropped: 0,
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
-    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), hands: new Set(), failedAt: new Map() },
+    focus: { engine: 'unknown', start: null, begun: false, apple: false },
+    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), hands: new Set(), cmds: new Set(), failedAt: new Map() },
     monitorIds: new Set(),
     asks: new Map(),
     run: null,
@@ -896,6 +1173,7 @@ export const register: Register = (on, options) => {
     askCounter: 0,
     pp: emptyProgress(),
     hand: emptyHand(),
+    cmd: emptyCmd(),
     skewMs: 0,
     snap: null,
   }
@@ -912,6 +1190,21 @@ export const register: Register = (on, options) => {
     }
     return r
   })
+  // The engine's own report of whether this session's tab is the one in front. A state.set hook can hold or change the value,
+  // so it is not async, awaits nothing, does its own work in a try and passes the event on unchanged as its last line. The
+  // registration is in a try: an engine that refuses it leaves the mod as it was.
+  try {
+    on('state.set', { plugin: 'engine', key: 'focus' }, ($, e, next) => {
+      try {
+        noteFocus($, ctx, e.value)
+      } catch {
+        // a note must not fail the event
+      }
+      return next(e)
+    }).catch((_, e, next) => next(e))
+  } catch {
+    // no focus word from the engine
+  }
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
     await observe($, ctx, titleStep(e.session_title))
@@ -1013,7 +1306,7 @@ export const register: Register = (on, options) => {
         ctx.answer = null
       }
     }
-    await observe($, ctx, steps(effortStep(e), handWordStep(ctx, agent, 'waiting'), wordStep(agent, 'waiting'), askStep(ctx, agent, e, entry?.id, permit)))
+    await observe($, ctx, steps(effortStep(e), handWordStep(ctx, agent, 'waiting'), cmdWordStep(ctx, agent, 'waiting'), wordStep(agent, 'waiting'), askStep(ctx, agent, e, entry?.id, permit)))
     const r = await next(e)
     if (entry === null) return r
     const mine = entry
@@ -1123,6 +1416,12 @@ export const register: Register = (on, options) => {
   // only this event, and a stopped agent gets no SubagentStop)
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) stopAnswer(ctx)
+    // The main turn's id is let go and the command id replaced, before any await (noteTurnComplete); the send follows the word below
+    try {
+      noteTurnComplete(ctx.cmd, e)
+    } catch {
+      // as observe
+    }
     // No call outlives its loop's turn
     try {
       removeLoop(ctx.pp, e.agentId ?? '', ppNow(ctx))
@@ -1130,8 +1429,55 @@ export const register: Register = (on, options) => {
       // as observe
     }
     await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : wordStep(undefined, 'idle'))
+    if (!e.agentId) kickCmds($, ctx)
     return next(e)
   })
+  // A turn begins: the main turn's id is held (a stop aborts it) and the command id replaced, once per main turn, never per tool
+  // call; while a stop's guard is up, a main turn that starts with other text than STOP_TEXT is aborted (noteTurnStart). An observer.
+  try {
+    on('turn.start', ($, e, next) => {
+      try {
+        noteTurnStart(ctx.cmd, e)
+        if (!e.agentId) kickCmds($, ctx)
+      } catch {
+        // an observer must not fail the event
+      }
+      return next(e)
+    })
+  } catch {
+    // the engine does not know the event: the mod goes on without commands
+  }
+  // A prompt of the main thread: only the agent id and the origin's kind are read, for the hold (noteCmdPrompt): his own typing
+  // at the Mac ends a pause or a stop, any other kind keeps it. The mod's own submits raise none. An observer.
+  try {
+    on('prompt.submit', ($, e, next) => {
+      try {
+        if (noteCmdPrompt(ctx.cmd, e as unknown as { agentId?: unknown; origin?: unknown })) kickCmds($, ctx)
+      } catch {
+        // an observer must not fail the event
+      }
+      return next(e)
+    })
+  } catch {
+    // the engine does not know the event: a hold then ends only by a word or a clear
+  }
+  // A slash command: Remote Control turned on, by whoever typed it, is noted as the mark (a command the mod runs itself reaches no
+  // hook: its mark is set when its run resolves). An observer.
+  try {
+    on('command.run', ($, e, next) => {
+      try {
+        if (isRemoteRun((e as { command?: unknown }).command) && !ctx.cmd.remote) {
+          ctx.cmd.remote = true
+          kickCmds($, ctx)
+        }
+      } catch {
+        // an observer must not fail the event
+      }
+      return next(e)
+    })
+  } catch {
+    // the engine does not know the event: the mark is then set only by the mod's own run
+  }
   // The rows the session appends, at the three doors the step and the prompt read: an observer. It notes in a try of its own, calls no
   // `$` and awaits nothing, and returns next(e) as it is. While no app asks it reads nothing of the row's message. It is
   // registered in a try, so that an engine without the event does not stop the mod.
@@ -1172,6 +1518,14 @@ export const register: Register = (on, options) => {
     clearAll(ctx.pp)
     // The handoff's id, mark and notes go with the session id (a clear gives a new one)
     clearHand(ctx.hand)
+    // Commands: a clear ends the hold and forgets the id and the one acted on (the remote mark and the slot stay); the end of the
+    // session forgets all of it
+    try {
+      if (e.reason === 'clear' || e.reason === 'resume') clearCmd(ctx.cmd)
+      else endCmd(ctx.cmd)
+    } catch {
+      // as observe
+    }
     try {
       const clearing = e.reason === 'clear' || e.reason === 'resume'
       ctx.pending = false
@@ -1184,7 +1538,10 @@ export const register: Register = (on, options) => {
       const snap = await bump($, ctx)
       await sendAll($, ctx, () => JSON.stringify(buildEnd(snap.seq, e.sessionId)))
       // The process goes on under a new id: idle, no agents, no name, until its events arrive
-      if (clearing) await update($, ctx, (s, nowS) => afterClear(s, nowS))
+      if (clearing) {
+        await update($, ctx, (s, nowS) => afterClear(s, nowS))
+        kickCmds($, ctx)
+      }
     } catch {
       // the app drops a session whose process has gone
     }
