@@ -128,16 +128,11 @@ import {
   CC_MIN_COMMAND_VERSION,
   CONTINUE_TEXT,
   NOTIFY_TEXT,
-  PAUSE_TEXT,
-  PREPARE_TEXT,
-  PROGRESS_TEXT,
   PROMPT_TEXTS,
   QUIET_TEXT,
-  RESUME_TEXT,
   STOP_TEXT,
   STOP_WAIT_MS,
   STOP_WAIT_ROUNDS,
-  SUMMARY_TEXT,
   cflagsOf,
   clearCmd,
   commandAction,
@@ -187,6 +182,8 @@ const wire = (on: any, o: Opts = {}) => {
   const w = {
     clock,
     sent: [] as Sent[],
+    // Every line the mod gives $.ui.log, as the event carries it (text and to)
+    logs: [] as any[],
     sessionId: 'sess-1',
     saved: undefined as any,
     runs: [] as any[],
@@ -225,6 +222,10 @@ const wire = (on: any, o: Opts = {}) => {
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
+  on('ui.log', (_: any, e: any) => {
+    w.logs.push(e)
+    return { value: null }
+  })
   on('classic.SessionStart', () => ({}))
   on('classic.UserPromptSubmit', async () => {
     const during = w.duringPrompt
@@ -376,7 +377,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.15.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.16.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -392,7 +393,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.15.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.16.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1116,7 +1117,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.15.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.16.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2192,7 +2193,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.15.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.16.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2233,7 +2234,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.15.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.16.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -4903,7 +4904,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.15.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.16.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5018,7 +5019,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.15.0')
+  expect(b.mod).toBe('1.16.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -7229,62 +7230,26 @@ test('focus pure: startAfterGet ignores the answer when a word arrived meanwhile
 
 // ---------------------------------------------------------------- commands from the phone (mod 1.14.0)
 
-// The summary prompt in full, with one sentence that would make the session stop and wait; SUMMARY_TEXT must be this
-// text without that sentence
-const SUMMARY_SOURCE = [
-  'Pause and give me a quick status check on the task you\'re working on. Keep it under 150 words, plain language, in exactly this format:',
-  '',
-  '**Task:** One sentence: what you\'re working on and the end goal.',
-  '**Done:** 3–5 short bullets of what\'s finished (results, not process).',
-  '**Now:** What you were in the middle of.',
-  '**Left:** Short bullets of the remaining steps.',
-  '**Progress:** Rough % complete, and what it\'s based on (e.g. "4 of 7 steps").',
-  '**Time so far:** Work this out from message timestamps, tool output or the system date if you can see them. If you can\'t measure it, write "Unknown". Don\'t guess.',
-  '**Time left:** A rough estimate (in minutes or number of turns) plus your confidence: low, medium or high.',
-  '**Blockers:** Anything you need from me, or "None".',
-  '',
-  'Be candid. Say so if anything failed, got skipped, or you\'re unsure about it. After the summary, stop and wait for me to say "continue".',
-  '',
-  'Then carry on with the task.',
-].join('\n')
-const SUMMARY_STOP_SENTENCE = ' After the summary, stop and wait for me to say "continue".'
-
 const CS = (o: Partial<CmdState> = {}): CmdState => ({ turnRuns: false, background: false, ask: false, hold: 'none', remote: false, pending: null, ...o })
 const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandAction(w, s) === 'act')
 
-test('commands pure: the twelve words, their constants and the limits', () => {
-  expect([...COMMAND_WORDS]).toEqual(['summary', 'progress', 'pause', 'stop', 'resume', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.15.0', 2000, 5, '2.1.341'])
-  expect(RESUME_TEXT).toBe('resume')
-  expect(CONTINUE_TEXT).toBe('continue')
-  expect(PAUSE_TEXT).toBe('Finish the step you are on, then stop and wait until I say resume. Do not start the next step.')
-  expect(PROGRESS_TEXT).toBe('Reply with one line only: your progress on the task as a percentage, and what it is based on (for example "4 of 7 steps"). Then carry on with the task.')
+test('commands pure: the five words, their constants and the limits', () => {
+  expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.16.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
+  expect(CONTINUE_TEXT).toBe('continue')
   expect(QUIET_TEXT).toBe("Don't send me push notifications from now on, until I say you may again. Keep working as before.")
   expect(NOTIFY_TEXT).toBe('You may send me push notifications again when something needs me.')
-  expect(PREPARE_TEXT).toBe(
-    'Prepare a handoff to a new session now, as your instructions for a handoff describe: save what the next session needs, write down where things stand and the exact next step, and give me the prompt that starts it.',
-  )
-  expect(Object.keys(PROMPT_TEXTS)).toEqual(['summary', 'progress', 'pause', 'resume', 'continue', 'quiet', 'notify', 'prepare'])
-  expect(COMMAND_RUNS).toEqual({ compact: 'compact', remote: 'remote-control', exit: 'exit' })
+  expect(Object.keys(PROMPT_TEXTS)).toEqual(['continue', 'quiet', 'notify'])
+  expect(COMMAND_RUNS).toEqual({ remote: 'remote-control' })
   for (const w of COMMAND_WORDS) expect([w, isCommandWord(w), isPromptWord(w) || isRunWord(w) || w === 'stop']).toEqual([w, true, true])
-  for (const bad of ['', 'Summary', 'constructor', '__proto__', 'toString', 'stop ', 7, null, undefined, {}]) expect([bad, isCommandWord(bad), isPromptWord(bad), isRunWord(bad)]).toEqual([bad, false, false, false])
+  for (const bad of ['', 'Summary', 'summary', 'progress', 'pause', 'resume', 'compact', 'prepare', 'exit', 'constructor', '__proto__', 'toString', 'stop ', 7, null, undefined, {}]) expect([bad, isCommandWord(bad), isPromptWord(bad), isRunWord(bad)]).toEqual([bad, false, false, false])
 })
 
 test('commands pure: no text the mod submits names a product or a path', () => {
   for (const t of [...Object.values(PROMPT_TEXTS), STOP_TEXT]) expect([t.slice(0, 30), /claude|anthropic|halfmarble|\/Users|~\//i.test(t)]).toEqual([t.slice(0, 30), false])
-})
-
-test('commands pure: the summary is the full prompt, byte for byte, without the sentence that would make the session stop and wait', () => {
-  expect(SUMMARY_SOURCE.split(SUMMARY_STOP_SENTENCE).length).toBe(2)
-  expect(SUMMARY_TEXT).toBe(SUMMARY_SOURCE.replace(SUMMARY_STOP_SENTENCE, ''))
-  expect(SUMMARY_TEXT.includes('stop and wait')).toBe(false)
-  expect(SUMMARY_TEXT.startsWith('Pause and give me a quick status check on the task you\'re working on.')).toBe(true)
-  expect(SUMMARY_TEXT.includes('3\u20135 short bullets')).toBe(true)
-  expect(SUMMARY_TEXT.includes('**Blockers:** Anything you need from me, or "None".\n\nBe candid. Say so if anything failed, got skipped, or you\'re unsure about it.\n\nThen carry on with the task.')).toBe(true)
-  expect(SUMMARY_TEXT.endsWith('Then carry on with the task.')).toBe(true)
 })
 
 test('commands pure: a command id is 16 lowercase hex digits, made over the session, the time, the counter and the word command', () => {
@@ -7297,120 +7262,87 @@ test('commands pure: a command id is 16 lowercase hex digits, made over the sess
   expect(commandIdOf(p)).not.toBe(handoffIdOf(p))
 })
 
-test('commands pure: commandAction, summary, progress and quiet: no ask, not held, nothing pending, in any state', () => {
-  for (const w of ['summary', 'progress', 'quiet'] as const) {
+test('commands pure: commandAction, quiet: no ask, not held, nothing pending, in any state', () => {
+  for (const w of ['quiet'] as const) {
     for (const o of [{}, { turnRuns: true }, { background: true }, { turnRuns: true, background: true }, { remote: true }])
       expect([w, JSON.stringify(o), commandAction(w, CS(o))]).toEqual([w, JSON.stringify(o), 'act'])
-    for (const o of [{ ask: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { pending: 'summary' as const }, { pending: 'stop' as const }])
+    for (const o of [{ ask: true }, { hold: 'stopped' as const }, { pending: 'quiet' as const }, { pending: 'stop' as const }])
       expect([w, JSON.stringify(o), commandAction(w, CS(o))]).toEqual([w, JSON.stringify(o), 'refuse'])
   }
 })
 
-test('commands pure: commandAction, pause: only while the main turn runs, no ask, not held, nothing pending', () => {
-  expect(commandAction('pause', CS({ turnRuns: true }))).toBe('act')
-  expect(commandAction('pause', CS({ turnRuns: true, background: true }))).toBe('act')
-  expect(commandAction('pause', CS())).toBe('refuse')
-  expect(commandAction('pause', CS({ background: true }))).toBe('refuse')
-  for (const o of [{ ask: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { pending: 'quiet' as const }])
-    expect([JSON.stringify(o), commandAction('pause', CS({ turnRuns: true, ...o }))]).toEqual([JSON.stringify(o), 'refuse'])
-})
-
-test('commands pure: commandAction, stop: no ask; a turn runs or background work is listed; refused while compact or a stop pends', () => {
+test('commands pure: commandAction, stop: no ask; a turn runs or background work is listed; refused while a stop pends', () => {
   expect(commandAction('stop', CS({ turnRuns: true }))).toBe('act')
   expect(commandAction('stop', CS({ background: true }))).toBe('act')
   // at an idle session with nothing running it sends nothing
   expect(commandAction('stop', CS())).toBe('refuse')
   expect(commandAction('stop', CS({ turnRuns: true, ask: true }))).toBe('refuse')
-  for (const hold of ['none', 'paused', 'stopped'] as const) expect([hold, commandAction('stop', CS({ turnRuns: true, hold }))]).toEqual([hold, 'act'])
-  // a word pending: every one but compact and stop lets a stop through
+  for (const hold of ['none', 'stopped'] as const) expect([hold, commandAction('stop', CS({ turnRuns: true, hold }))]).toEqual([hold, 'act'])
+  // a word pending: every one but stop lets a stop through
   for (const w of COMMAND_WORDS) {
-    const want = w === 'compact' || w === 'stop' ? 'refuse' : 'act'
+    const want = w === 'stop' ? 'refuse' : 'act'
     expect([w, commandAction('stop', CS({ turnRuns: true, pending: w }))]).toEqual([w, want])
     expect([w, commandAction('stop', CS({ background: true, pending: w }))]).toEqual([w, want])
   }
 })
 
-test('commands pure: commandAction, resume and continue: the main thread is idle, no ask, nothing pending, and the hold decides', () => {
-  expect(commandAction('resume', CS({ hold: 'paused' }))).toBe('act')
-  expect(commandAction('resume', CS({ hold: 'paused', background: true }))).toBe('act')
-  for (const o of [{}, { hold: 'stopped' as const }, { hold: 'paused' as const, turnRuns: true }, { hold: 'paused' as const, ask: true }, { hold: 'paused' as const, pending: 'notify' as const }])
-    expect([JSON.stringify(o), commandAction('resume', CS(o))]).toEqual([JSON.stringify(o), 'refuse'])
-  for (const o of [{}, { hold: 'stopped' as const }, { background: true }, { hold: 'stopped' as const, background: true }]) expect([JSON.stringify(o), commandAction('continue', CS(o))]).toEqual([JSON.stringify(o), 'act'])
-  for (const o of [{ hold: 'paused' as const }, { turnRuns: true }, { ask: true }, { pending: 'compact' as const }])
+test('commands pure: commandAction, continue: the main thread is idle, no ask, nothing pending, held by a stop or not', () => {
+  for (const o of [{}, { hold: 'stopped' as const }, { background: true }, { hold: 'stopped' as const, background: true }, { remote: true }])
+    expect([JSON.stringify(o), commandAction('continue', CS(o))]).toEqual([JSON.stringify(o), 'act'])
+  for (const o of [{ turnRuns: true }, { turnRuns: true, hold: 'stopped' as const }, { ask: true }, { pending: 'quiet' as const }, { pending: 'stop' as const, hold: 'stopped' as const }])
     expect([JSON.stringify(o), commandAction('continue', CS(o))]).toEqual([JSON.stringify(o), 'refuse'])
 })
 
 test('commands pure: commandAction, notify: no ask and nothing pending, whatever the state and the hold', () => {
-  for (const o of [{}, { turnRuns: true }, { background: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { turnRuns: true, hold: 'paused' as const }])
+  for (const o of [{}, { turnRuns: true }, { background: true }, { hold: 'stopped' as const }])
     expect([JSON.stringify(o), commandAction('notify', CS(o))]).toEqual([JSON.stringify(o), 'act'])
-  for (const o of [{ ask: true }, { pending: 'summary' as const }, { pending: 'stop' as const }]) expect([JSON.stringify(o), commandAction('notify', CS(o))]).toEqual([JSON.stringify(o), 'refuse'])
-})
-
-test('commands pure: commandAction, compact, prepare and exit: the main thread idle, no background work, no ask, not held, nothing pending', () => {
-  for (const w of ['compact', 'prepare', 'exit'] as const) {
-    expect([w, commandAction(w, CS())]).toEqual([w, 'act'])
-    expect([w, commandAction(w, CS({ remote: true }))]).toEqual([w, 'act'])
-    for (const o of [{ turnRuns: true }, { background: true }, { ask: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { pending: 'prepare' as const }])
-      expect([w, JSON.stringify(o), commandAction(w, CS(o))]).toEqual([w, JSON.stringify(o), 'refuse'])
-  }
+  for (const o of [{ ask: true }, { pending: 'quiet' as const }, { pending: 'stop' as const }]) expect([JSON.stringify(o), commandAction('notify', CS(o))]).toEqual([JSON.stringify(o), 'refuse'])
 })
 
 test('commands pure: commandAction, remote: also while busy, never while the mark is set, not held, no ask, nothing pending', () => {
   for (const o of [{}, { turnRuns: true }, { background: true }]) expect([JSON.stringify(o), commandAction('remote', CS(o))]).toEqual([JSON.stringify(o), 'act'])
-  for (const o of [{ remote: true }, { ask: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { pending: 'remote' as const }])
+  for (const o of [{ remote: true }, { ask: true }, { hold: 'stopped' as const }, { pending: 'remote' as const }])
     expect([JSON.stringify(o), commandAction('remote', CS(o))]).toEqual([JSON.stringify(o), 'refuse'])
 })
 
-test('commands pure: the words that act, state by state, are the phone\'s lists in the twelve words\' order', () => {
-  expect(acting(CS())).toEqual(['summary', 'progress', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'])
-  expect(acting(CS({ turnRuns: true }))).toEqual(['summary', 'progress', 'pause', 'stop', 'quiet', 'notify', 'remote'])
-  expect(acting(CS({ background: true }))).toEqual(['summary', 'progress', 'stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect(acting(CS({ turnRuns: true, pending: 'summary' }))).toEqual(['stop'])
-  expect(acting(CS({ turnRuns: true, pending: 'compact' }))).toEqual([])
+test('commands pure: the words that act, state by state, are the phone\'s lists in the five words\' order', () => {
+  expect(acting(CS())).toEqual(['continue', 'quiet', 'notify', 'remote'])
+  expect(acting(CS({ turnRuns: true }))).toEqual(['stop', 'quiet', 'notify', 'remote'])
+  expect(acting(CS({ background: true }))).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
+  expect(acting(CS({ remote: true }))).toEqual(['continue', 'quiet', 'notify'])
+  expect(acting(CS({ turnRuns: true, pending: 'quiet' }))).toEqual(['stop'])
+  expect(acting(CS({ turnRuns: true, pending: 'stop' }))).toEqual([])
   expect(acting(CS({ ask: true, turnRuns: true, background: true }))).toEqual([])
-  expect(acting(CS({ remote: true }))).toEqual(['summary', 'progress', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'exit'])
-})
-
-test('commands pure: while paused every word but resume, stop and notify is refused, each where it fits', () => {
-  expect(acting(CS({ hold: 'paused' }))).toEqual(['resume', 'notify'])
-  expect(acting(CS({ hold: 'paused', turnRuns: true }))).toEqual(['stop', 'notify'])
-  expect(acting(CS({ hold: 'paused', background: true }))).toEqual(['stop', 'resume', 'notify'])
-  for (const o of [{}, { turnRuns: true }, { background: true }, { turnRuns: true, background: true }, { remote: true }])
-    for (const w of acting(CS({ hold: 'paused', ...o }))) expect(['resume', 'stop', 'notify'].includes(w)).toBe(true)
 })
 
 test('commands pure: while stopped every word but continue, stop and notify is refused, each where it fits', () => {
   expect(acting(CS({ hold: 'stopped' }))).toEqual(['continue', 'notify'])
   expect(acting(CS({ hold: 'stopped', turnRuns: true }))).toEqual(['stop', 'notify'])
   expect(acting(CS({ hold: 'stopped', background: true }))).toEqual(['stop', 'continue', 'notify'])
-  for (const o of [{}, { turnRuns: true }, { background: true }, { turnRuns: true, background: true }, { remote: true }])
-    for (const w of acting(CS({ hold: 'stopped', ...o }))) expect(['continue', 'stop', 'notify'].includes(w)).toBe(true)
+})
+
+test('commands pure: the hold after a word: stop holds, continue ends it, any other leaves it', () => {
+  for (const h of ['none', 'stopped'] as const) {
+    expect([h, holdAfter('stop', h), holdAfter('continue', h)]).toEqual([h, 'stopped', 'none'])
+    for (const w of ['quiet', 'notify', 'remote'] as const) expect([w, h, holdAfter(w, h)]).toEqual([w, h, h])
+  }
 })
 
 test('commands pure: commandAction refuses an unknown word and every word while an ask is open', () => {
   for (const bad of ['', 'Summary', 'exit ', 'remote-control', 'constructor', 7, null, undefined]) expect([bad, commandAction(bad, CS({ turnRuns: true }))]).toEqual([bad, 'refuse'])
-  for (const o of [{}, { turnRuns: true }, { background: true }, { hold: 'paused' as const }, { hold: 'stopped' as const }, { remote: true }]) expect(acting(CS({ ask: true, ...o }))).toEqual([])
+  for (const o of [{}, { turnRuns: true }, { background: true }, { hold: 'stopped' as const }, { remote: true }]) expect(acting(CS({ ask: true, ...o }))).toEqual([])
 })
 
-test('commands pure: the hold after a word: pause holds, stop holds (a paused session becomes stopped), resume and continue end it, any other leaves it', () => {
-  expect([holdAfter('pause', 'none'), holdAfter('stop', 'none'), holdAfter('stop', 'paused'), holdAfter('stop', 'stopped')]).toEqual(['paused', 'stopped', 'stopped', 'stopped'])
-  expect([holdAfter('resume', 'paused'), holdAfter('continue', 'stopped'), holdAfter('continue', 'none')]).toEqual(['none', 'none', 'none'])
-  for (const w of ['summary', 'progress', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'] as const)
-    for (const h of ['none', 'paused', 'stopped'] as const) expect([w, h, holdAfter(w, h)]).toEqual([w, h, h])
-})
-
-test('commands pure: cflags: 1 paused, 2 pending, 4 remote, 8 stopped, never 1 and 8 together', () => {
+test('commands pure: cflags: 1 never set now, 2 pending, 4 remote, 8 stopped, never 1 and 8 together', () => {
   const c = emptyCmd()
   expect(cflagsOf(c)).toBe(0)
-  c.hold = 'paused'
-  expect(cflagsOf(c)).toBe(1)
-  c.pending = { word: 'summary', n: 1 }
-  expect(cflagsOf(c)).toBe(3)
-  c.remote = true
-  expect(cflagsOf(c)).toBe(7)
   c.hold = 'stopped'
+  expect(cflagsOf(c)).toBe(8)
+  c.pending = { word: 'quiet', n: 1 }
+  expect(cflagsOf(c)).toBe(10)
+  c.remote = true
   expect(cflagsOf(c)).toBe(14)
-  for (const h of ['none', 'paused', 'stopped'] as const)
+  for (const h of ['none', 'stopped'] as const)
     for (const p of [null, { word: 'stop' as const, n: 2 }])
       for (const r of [false, true]) {
         const f = cflagsOf({ ...emptyCmd(), hold: h, pending: p, remote: r })
@@ -7426,8 +7358,8 @@ test('commands pure: a prompt is submitted as the user\'s, entering the turn (wa
   }
 })
 
-test('commands pure: noteCmdPrompt: only his own typing at the Mac (composer) ends a pause or a stop, for each; any other kind, and a row with an agent id, keeps it', () => {
-  for (const hold of ['paused', 'stopped'] as const) {
+test('commands pure: noteCmdPrompt: only his own typing at the Mac (composer) ends a stop\'s hold; any other kind, and a row with an agent id, keeps it', () => {
+  for (const hold of ['stopped'] as const) {
     const c = (): Cmd => ({ ...emptyCmd(), hold })
     const a = c()
     expect([noteCmdPrompt(a, { origin: { kind: 'composer' } }), a.hold]).toEqual([true, 'none'])
@@ -7506,7 +7438,7 @@ test('commands pure: noteTurnStart under a stop\'s guard aborts and counts every
   noteTurnStart(c, { turnId: '', text: 'empty id' })
   expect([seen, guard.n, c.guard === guard, c.turn]).toEqual([['A', 'C'], 2, true, 'C'])
   // a turn of the stop text, alone or joined to a queued prompt, runs, and the guard is down
-  noteTurnStart(c, { turnId: 'D', text: `${SUMMARY_TEXT}\n\n${STOP_TEXT}` })
+  noteTurnStart(c, { turnId: 'D', text: `${QUIET_TEXT}\n\n${STOP_TEXT}` })
   expect([seen, guard.n, c.guard, c.turn]).toEqual([['A', 'C'], 2, null, 'D'])
   noteTurnStart(c, { turnId: 'E', text: 'after the stop' })
   expect(seen).toEqual(['A', 'C'])
@@ -7567,7 +7499,7 @@ test('commands pure: parseWaitReply takes {"cmd":"<word>","id":"<16 hex>"} and r
   const id = '0123456789abcdef'
   for (const word of COMMAND_WORDS) expect(parseWaitReply(`{"cmd":"${word}","id":"${id}"}`)).toEqual({ kind: 'cmd', word, id })
   expect(bytes(`{"cmd":"continue","id":"${id}"}`)).toBe(42)
-  expect(parseWaitReply(` { "id" : "${id}" , "cmd" : "exit" } `)).toEqual({ kind: 'cmd', word: 'exit', id })
+  expect(parseWaitReply(` { "id" : "${id}" , "cmd" : "remote" } `)).toEqual({ kind: 'cmd', word: 'remote', id })
   expect(parseWaitReply('{}')).toBe('none')
   expect(parseWaitReply('{"select":true}')).toBe('select')
   expect(parseWaitReply(`{"handoff":"${id}"}`)).toEqual({ kind: 'handoff', id })
@@ -7611,7 +7543,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.15.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.16.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7682,7 +7614,16 @@ const cmdWire = (on: any, o: CmdOpts = {}) => {
     return { value: {} }
   })
   on('turn.start', (_: any, e: any) => ({ text: e.text, turnId: e.turnId }))
-  return { ...w, waits, log, engine }
+  // saved is read from the harness each time: a spread would copy its value at this moment, undefined
+  return {
+    ...w,
+    get saved() {
+      return w.saved
+    },
+    waits,
+    log,
+    engine,
+  }
 }
 type CW = ReturnType<typeof cmdWire>
 const cmdPost = (w: { sent: Sent[] }) => w.sent.filter(s => String(s.init.url).endsWith('/v1/session') && String(s.path).includes('com.halfmarblellc.upmonitor')).pop()?.body
@@ -7717,7 +7658,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.15.0')
+  expect(cmdPost(w).mod).toBe('1.16.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7726,15 +7667,15 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   await cmdReady($, w)
   await running($, w)
   const id = await cidNow($, w)
-  await tapCmd(w, 'pause', id)
+  await tapCmd(w, 'stop', id)
   await w.clock.settle()
   const posts = (who: string) => w.sent.filter(s => String(s.init.url).endsWith('/v1/session') && String(s.path).includes(who))
   const a = posts('com.halfmarblellc.upmonitor').pop()!.body
   const b = posts('com.a.b').pop()!.body
   expect(HID_RE.test(a.state.cid)).toBe(true)
-  expect([a.state.cdone, a.state.cflags]).toEqual([id, 1])
+  expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.15.0')
+  expect(b.mod).toBe('1.16.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -7804,34 +7745,9 @@ test('commands hook: the id is replaced once per main turn: at its start, at its
   expect([id3 !== id0, id3 !== id1, id3 !== id2]).toEqual([true, true, true])
 })
 
-test('commands hook: a summary at idle submits the constant as the user\'s with the default wait; the id is spent, cdone is that id, nothing pends after', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  const id = await cidNow($, w)
-  await tapCmd(w, 'summary', id)
-  expect(submitsOf(w)).toEqual([{ text: SUMMARY_TEXT }])
-  const st = await cmdState($, w)
-  expect(st.cdone).toBe(id)
-  expect(st.cid).not.toBe(id)
-  expect(HID_RE.test(st.cid)).toBe(true)
-  expect('cflags' in st).toBe(false)
-  // the wait is parked again
-  expect(w.waits.count()).toBe(1)
-})
-
-test('commands hook: while the main turn runs a prompt is submitted with wait false', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await running($, w)
-  const id = await cidNow($, w)
-  await tapCmd(w, 'progress', id)
-  expect(submitsOf(w)).toEqual([{ text: PROGRESS_TEXT }])
-})
-
 for (const [word, text, turnRuns] of [
   ['quiet', QUIET_TEXT, false],
   ['notify', NOTIFY_TEXT, false],
-  ['prepare', PREPARE_TEXT, false],
   ['continue', CONTINUE_TEXT, false],
   ['quiet', QUIET_TEXT, true],
 ] as const)
@@ -7848,14 +7764,14 @@ test('commands hook: the id is spent before the act: an update goes out with a n
   const w = cmdWire(on, { submitGate: gate })
   await cmdReady($, w)
   const id = await cidNow($, w)
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
   expect(submitsOf(w).length).toBe(1)
   const st = await cmdState($, w)
   expect([st.cdone, st.cflags]).toEqual([id, 2])
   expect(st.cid).not.toBe(id)
   // the wait loop did not wait for the act: it is parked again
   expect(w.waits.count()).toBe(1)
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
   expect(submitsOf(w).length).toBe(1)
   // the act settles: the slot is cleared and the update says so
   gate.release(undefined)
@@ -7870,15 +7786,15 @@ test('commands hook: an id that is not the one held changes nothing: no submit, 
   await cmdReady($, w)
   const id = await cidNow($, w)
   const wrong = id === '0000000000000000' ? '1111111111111111' : '0000000000000000'
-  await tapCmd(w, 'summary', wrong)
+  await tapCmd(w, 'quiet', wrong)
   expect(submitsOf(w)).toEqual([])
   const st = await cmdState($, w)
   expect([st.cid, 'cdone' in st]).toEqual([id, false])
   // the id held still acts after it
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
   expect(submitsOf(w).length).toBe(1)
   // and an earlier id, spent, does nothing
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
   expect(submitsOf(w).length).toBe(1)
 })
 
@@ -7886,8 +7802,8 @@ test('commands hook: a word the table refuses spends the id, submits nothing and
   const w = cmdWire(on)
   await cmdReady($, w)
   const id = await cidNow($, w)
-  // pause at an idle session: nothing runs to pause
-  await tapCmd(w, 'pause', id)
+  // stop at an idle session: nothing runs to stop
+  await tapCmd(w, 'stop', id)
   expect(mine(w)).toEqual([])
   const st = await cmdState($, w)
   expect([st.cid !== id, HID_RE.test(st.cid), 'cdone' in st, 'cflags' in st]).toEqual([true, true, false, false])
@@ -7895,72 +7811,91 @@ test('commands hook: a word the table refuses spends the id, submits nothing and
   await tapCmd(w, 'notify', st.cid)
   const acted = await cmdState($, w)
   expect(acted.cdone).toBe(st.cid)
-  await tapCmd(w, 'resume', acted.cid)
+  await tapCmd(w, 'stop', acted.cid)
   expect(submitsOf(w).length).toBe(1)
   const refused = await cmdState($, w)
   expect([refused.cdone, refused.cid !== acted.cid]).toEqual([st.cid, true])
+})
+
+test('commands hook: a refused word gives the debug log one line: the state read, or the id held; a word that acts gives none', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  // the word does not fit: a stop at an idle session
+  const id = await cidNow($, w)
+  await tapCmd(w, 'stop', id)
+  const state = (o: string) => ({ text: `command refused: stop, id ${id}: ${o}`, to: 'debug' })
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0]).toMatchObject(state('turnRuns=false background=false ask=false hold=none remote=false pending=none'))
+  // the id is not the one held: that one is spent
+  const held = await cidNow($, w)
+  await tapCmd(w, 'quiet', id)
+  expect(w.logs.length).toBe(2)
+  expect(w.logs[1]).toMatchObject({ text: `command refused: quiet, id ${id}: the held id is ${held}`, to: 'debug' })
+  expect(mine(w)).toEqual([])
+  // the id held acts, with no line
+  await tapCmd(w, 'notify', held)
+  expect(submitsOf(w).length).toBe(1)
+  expect(w.logs.length).toBe(2)
+})
+
+test('commands hook: with a tool request open no id is held, and the debug line of a refused word says so', async ($, on) => {
+  const answer = holder()
+  const w = cmdWire(on, { replyText: '{"wait":true,"cmds":1,"asks":4}', answer: answer.hook() })
+  await cmdReady($, w)
+  const id = await cidNow($, w)
+  const asked = perm($, { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: '/home/t' })
+  await w.clock.settle()
+  expect('cid' in cmdPost(w).state).toBe(false)
+  await tapCmd(w, 'quiet', id)
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0]).toMatchObject({ text: `command refused: quiet, id ${id}: no id is held`, to: 'debug' })
+  expect(mine(w)).toEqual([])
+  answer.release({ value: { status: 200, ok: true, text: '{"allow":true}' } })
+  await asked
+})
+
+test('commands hook: the debug line of a refusal names the turn, the hold and the word that pends', async ($, on) => {
+  const gate = holder()
+  const w = cmdWire(on, { submitGate: gate })
+  await cmdReady($, w)
+  await running($, w)
+  await tapCmd(w, 'quiet', await cidNow($, w))
+  await tapCmd(w, 'notify', await cidNow($, w))
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0].text).toContain('turnRuns=true background=false ask=false hold=none remote=false pending=quiet')
+  await tapCmd(w, 'stop', await cidNow($, w))
+  await tapCmd(w, 'remote', await cidNow($, w))
+  expect(w.logs.length).toBe(2)
+  expect(w.logs[1].text).toContain('command refused: remote, ')
+  expect(w.logs[1].text).toContain('hold=stopped remote=false pending=stop')
+  gate.release(undefined)
+  await w.clock.settle()
+})
+
+test('commands hook: the debug line of a refusal names the background work and the remote mark; the remote that acts gives none', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await prompt($)
+  await stop($, WITH_BG)
+  await w.clock.settle()
+  await tapCmd(w, 'remote', await cidNow($, w))
+  expect(mine(w)).toEqual(['command remote-control'])
+  expect(w.logs).toEqual([])
+  await tapCmd(w, 'remote', await cidNow($, w))
+  expect(mine(w)).toEqual(['command remote-control'])
+  expect(w.logs.length).toBe(1)
+  expect(w.logs[0].text).toContain('turnRuns=false background=true ask=false hold=none remote=true pending=none')
 })
 
 test('commands hook: a wait reply that carries more than a word and an id, or an unknown word, is refused whole and nothing is submitted', async ($, on) => {
   const w = cmdWire(on)
   await cmdReady($, w)
   const id = await cidNow($, w)
-  await tapWith(w as unknown as HW, JSON.stringify({ cmd: 'summary', id, text: 'rm -rf /' }))
+  await tapWith(w as unknown as HW, JSON.stringify({ cmd: 'quiet', id, text: 'rm -rf /' }))
   await tapWith(w as unknown as HW, JSON.stringify({ cmd: 'rm -rf /', id }))
-  await tapWith(w as unknown as HW, JSON.stringify({ cmd: 'summary' }))
+  await tapWith(w as unknown as HW, JSON.stringify({ cmd: 'quiet' }))
   expect(mine(w)).toEqual([])
-})
-
-test('commands hook: pause is accepted while the turn runs, sets the hold in the step that accepts it, and holds after its submit settles; while paused only resume, stop and notify act', async ($, on) => {
-  const gate = holder()
-  const w = cmdWire(on, { submitGate: gate })
-  await cmdReady($, w)
-  await running($, w)
-  await tapCmd(w, 'pause', await cidNow($, w))
-  expect(submitsOf(w)).toEqual([{ text: PAUSE_TEXT }])
-  // paused and pending at once, before the submit has settled
-  expect((await cmdState($, w)).cflags).toBe(3)
-  gate.release(undefined)
-  await w.clock.settle()
-  expect((await cmdState($, w)).cflags).toBe(1)
-  // a summary and a quiet while paused: refused
-  await tapCmd(w, 'summary', await cidNow($, w))
-  await tapCmd(w, 'quiet', await cidNow($, w))
-  expect(submitsOf(w).length).toBe(1)
-  expect((await cmdState($, w)).cflags).toBe(1)
-  // notify: acts, and the hold stays
-  await tapCmd(w, 'notify', await cidNow($, w))
-  gate.release(undefined)
-  await w.clock.settle()
-  expect(submitsOf(w).length).toBe(2)
-  expect(submitsOf(w)[1]).toEqual({ text: NOTIFY_TEXT })
-  expect((await cmdState($, w)).cflags).toBe(1)
-  // continue while paused: refused, and so is resume while the turn still runs
-  await tapCmd(w, 'continue', await cidNow($, w))
-  await tapCmd(w, 'resume', await cidNow($, w))
-  expect(submitsOf(w).length).toBe(2)
-  // the step ends: resume acts, with the default wait, and ends the hold
-  await turn($, { turnId: 'T1' })
-  await w.clock.settle()
-  await tapCmd(w, 'resume', await cidNow($, w))
-  gate.release(undefined)
-  await w.clock.settle()
-  expect(submitsOf(w)[2]).toEqual({ text: RESUME_TEXT })
-  expect((await cmdState($, w)).cflags).toBeUndefined()
-})
-
-test('commands hook: continue ends a stop\'s hold and submits the word', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await running($, w)
-  await tapCmd(w, 'stop', await cidNow($, w))
-  await w.clock.advance(STOP_WAIT_MS)
-  await w.clock.settle()
-  expect((await cmdState($, w)).cflags).toBe(8)
-  await turn($, { turnId: 'T1', isAborted: true })
-  await tapCmd(w, 'continue', await cidNow($, w))
-  expect(submitsOf(w).pop()).toEqual({ text: CONTINUE_TEXT })
-  expect((await cmdState($, w)).cflags).toBeUndefined()
+  expect(w.logs).toEqual([])
 })
 
 test('commands hook: stop under a turn aborts the main turn, waits STOP_WAIT_MS after the abort resolves, then submits STOP_TEXT with the default wait; stopped is set before the abort', async ($, on) => {
@@ -7999,6 +7934,39 @@ test('commands hook: stop while only background work is listed submits STOP_TEXT
   expect((await cmdState($, w)).cflags).toBe(8)
 })
 
+test('commands hook: continue ends a stop\'s hold and submits the word', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await running($, w)
+  await tapCmd(w, 'stop', await cidNow($, w))
+  await w.clock.advance(STOP_WAIT_MS)
+  await w.clock.settle()
+  expect((await cmdState($, w)).cflags).toBe(8)
+  await turn($, { turnId: 'T1', isAborted: true })
+  await tapCmd(w, 'continue', await cidNow($, w))
+  expect(submitsOf(w).pop()).toEqual({ text: CONTINUE_TEXT })
+  expect((await cmdState($, w)).cflags).toBeUndefined()
+  // a stop and a continue that act give no debug line
+  expect(w.logs).toEqual([])
+})
+
+test('commands hook: while stopped, quiet and remote are refused and the hold stays; notify acts and keeps it', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await running($, w)
+  await tapCmd(w, 'stop', await cidNow($, w))
+  await w.clock.advance(STOP_WAIT_MS)
+  await w.clock.settle()
+  await turn($, { turnId: 'T1', isAborted: true })
+  const before = mine(w).length
+  for (const word of ['quiet', 'remote']) await tapCmd(w, word, await cidNow($, w))
+  expect(mine(w).length).toBe(before)
+  expect((await cmdState($, w)).cflags).toBe(8)
+  await tapCmd(w, 'notify', await cidNow($, w))
+  expect(submitsOf(w).pop()).toEqual({ text: NOTIFY_TEXT })
+  expect((await cmdState($, w)).cflags).toBe(8)
+})
+
 test('commands hook: stop at an idle session with nothing running sends nothing', async ($, on) => {
   const w = cmdWire(on)
   await cmdReady($, w)
@@ -8010,30 +7978,15 @@ test('commands hook: stop at an idle session with nothing running sends nothing'
   expect('cflags' in (await cmdState($, w))).toBe(false)
 })
 
-test('commands hook: a stop on a paused session turns paused into stopped, never both', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await running($, w)
-  await tapCmd(w, 'pause', await cidNow($, w))
-  expect((await cmdState($, w)).cflags).toBe(1)
-  await tapCmd(w, 'stop', await cidNow($, w))
-  const st = await cmdState($, w)
-  expect(st.cflags & 1).toBe(0)
-  expect(st.cflags & 8).toBe(8)
-  await w.clock.advance(STOP_WAIT_MS)
-  await w.clock.settle()
-  expect((await cmdState($, w)).cflags).toBe(8)
-})
-
 test('commands hook: every word but stop is refused while an act pends, a stop included while a stop pends', async ($, on) => {
   const gate = holder()
   const w = cmdWire(on, { submitGate: gate })
   await cmdReady($, w)
   await running($, w)
-  await tapCmd(w, 'summary', await cidNow($, w))
+  await tapCmd(w, 'quiet', await cidNow($, w))
   expect(submitsOf(w).length).toBe(1)
-  for (const word of ['progress', 'pause', 'quiet', 'notify', 'remote']) await tapCmd(w, word, await cidNow($, w))
-  expect(mine(w)).toEqual([`submit ${SUMMARY_TEXT}`])
+  for (const word of ['continue', 'quiet', 'notify', 'remote']) await tapCmd(w, word, await cidNow($, w))
+  expect(mine(w)).toEqual([`submit ${QUIET_TEXT}`])
   // a stop acts, and a second stop is refused while it pends
   await tapCmd(w, 'stop', await cidNow($, w))
   expect(mine(w)[1]).toBe('abort T1')
@@ -8050,21 +8003,21 @@ test('commands hook: stop with a prompt pending aborts the turn, then the turn t
   const w = cmdWire(on, { submitGate: gate })
   await cmdReady($, w)
   await running($, w, 'T1')
-  await tapCmd(w, 'summary', await cidNow($, w))
+  await tapCmd(w, 'quiet', await cidNow($, w))
   await tapCmd(w, 'stop', await cidNow($, w))
   await w.clock.settle()
-  expect(mine(w)).toEqual([`submit ${SUMMARY_TEXT}`, 'abort T1'])
+  expect(mine(w)).toEqual([`submit ${QUIET_TEXT}`, 'abort T1'])
   // the pending prompt starts a turn of its own after the abort: aborted, and the wait starts again
   await w.clock.advance(100)
-  await turnStart($, 'T2', { text: SUMMARY_TEXT })
+  await turnStart($, 'T2', { text: QUIET_TEXT })
   await w.clock.settle()
-  expect(mine(w)).toEqual([`submit ${SUMMARY_TEXT}`, 'abort T1', 'abort T2'])
+  expect(mine(w)).toEqual([`submit ${QUIET_TEXT}`, 'abort T1', 'abort T2'])
   await w.clock.advance(2 * STOP_WAIT_MS - 101)
   await w.clock.settle()
   expect(mine(w).length).toBe(3)
   await w.clock.advance(1)
   await w.clock.settle()
-  expect(mine(w)).toEqual([`submit ${SUMMARY_TEXT}`, 'abort T1', 'abort T2', `submit ${STOP_TEXT}`])
+  expect(mine(w)).toEqual([`submit ${QUIET_TEXT}`, 'abort T1', 'abort T2', `submit ${STOP_TEXT}`])
 })
 
 test('commands hook: stop during many short calls: the turn a moved command\'s notice starts in the wait is aborted, STOP_TEXT goes after a span with none, and its own turn runs', async ($, on) => {
@@ -8302,60 +8255,6 @@ test('commands hook: his prompt after the time limit ran out during a hung abort
   expect(mine(w)).toEqual(['abort T1'])
 })
 
-test('commands hook: stop is refused while a compact pends, and acts once the compaction is over, aborting the turn', async ($, on) => {
-  const gate = holder()
-  const w = cmdWire(on, { commandGate: gate })
-  await cmdReady($, w)
-  await tapCmd(w, 'compact', await cidNow($, w))
-  expect(mine(w)).toEqual(['command compact'])
-  // a turn begins at the Mac while the compaction runs: a stop is refused
-  await turnStart($, 'T1')
-  await w.clock.settle()
-  await tapCmd(w, 'stop', await cidNow($, w))
-  expect(mine(w)).toEqual(['command compact'])
-  gate.release(undefined)
-  await w.clock.settle()
-  expect((await cmdState($, w)).cflags).toBeUndefined()
-  // the compaction is over: a stop acts, with no prompt pending
-  await tapCmd(w, 'stop', await cidNow($, w))
-  expect(mine(w)).toEqual(['command compact', 'abort T1'])
-})
-
-test('commands hook: compact and exit run their slash command at an idle session', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await tapCmd(w, 'exit', await cidNow($, w))
-  expect(mine(w)).toEqual(['command exit'])
-  await tapCmd(w, 'compact', await cidNow($, w))
-  expect(mine(w)).toEqual(['command exit', 'command compact'])
-})
-
-test('commands hook: compact, exit and prepare are refused under a turn', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await running($, w)
-  for (const word of ['compact', 'exit', 'prepare']) await tapCmd(w, word, await cidNow($, w))
-  expect(mine(w)).toEqual([])
-})
-
-test('commands hook: compact, exit and prepare are refused while background work is listed, and while held', async ($, on) => {
-  const w = cmdWire(on)
-  await cmdReady($, w)
-  await prompt($)
-  await stop($, WITH_BG)
-  await w.clock.settle()
-  for (const word of ['compact', 'exit', 'prepare']) await tapCmd(w, word, await cidNow($, w))
-  expect(mine(w)).toEqual([])
-  // held by a stop: the stop prompt goes at once (background work only); then nothing but continue and notify acts
-  await tapCmd(w, 'stop', await cidNow($, w))
-  expect(mine(w)).toEqual([`submit ${STOP_TEXT}`])
-  await prompt($)
-  await stop($)
-  await w.clock.settle()
-  for (const word of ['compact', 'exit', 'prepare', 'summary', 'remote']) await tapCmd(w, word, await cidNow($, w))
-  expect(mine(w)).toEqual([`submit ${STOP_TEXT}`])
-})
-
 test('commands hook: remote runs /remote-control, sets the mark when the run resolves, and is never offered twice', async ($, on) => {
   const w = cmdWire(on)
   await cmdReady($, w)
@@ -8371,7 +8270,7 @@ test('commands hook: remote runs /remote-control, sets the mark when the run res
 test('commands hook: a /remote-control typed at the Mac sets the mark, and so does nothing else typed', async ($, on) => {
   const w = cmdWire(on)
   await cmdReady($, w)
-  await ($ as any).command.run({ command: 'compact', args: '', origin: { kind: 'composer' } })
+  await ($ as any).command.run({ command: 'help', args: '', origin: { kind: 'composer' } })
   await w.clock.settle()
   expect('cflags' in (await cmdState($, w))).toBe(false)
   await ($ as any).command.run({ command: 'remote-control', args: '', origin: { kind: 'composer' } })
@@ -8383,7 +8282,7 @@ test('commands hook: a /remote-control typed at the Mac sets the mark, and so do
   expect((await cmdState($, w)).cflags).toBe(4)
 })
 
-for (const hold of ['pause', 'stop'] as const)
+for (const hold of ['stop'] as const)
   test(`commands hook: his own typing at the Mac ends a ${hold}; a message from another session, a task's notice, a bridge or a kind not seen yet keeps it`, async ($, on) => {
     const w = cmdWire(on)
     await cmdReady($, w)
@@ -8391,7 +8290,7 @@ for (const hold of ['pause', 'stop'] as const)
     await tapCmd(w, hold, await cidNow($, w))
     await w.clock.advance(STOP_WAIT_MS)
     await w.clock.settle()
-    const want = hold === 'pause' ? 1 : 8
+    const want = 8
     expect([hold, (await cmdState($, w)).cflags]).toEqual([hold, want])
     for (const kind of ['peer', 'peer-send-message', 'task-notification', 'bridge', 'new-kind'])
       await ($ as any).prompt.submit({ text: 'x', wait: false, origin: { kind } })
@@ -8408,34 +8307,39 @@ test('commands hook: a clear ends the hold and forgets the id acted on, keeps th
   await cmdReady($, w)
   await running($, w)
   await tapCmd(w, 'remote', await cidNow($, w))
-  await tapCmd(w, 'pause', await cidNow($, w))
+  await tapCmd(w, 'stop', await cidNow($, w))
   const before = await cmdState($, w)
-  expect([before.cflags, HID_RE.test(before.cdone)]).toEqual([5, true])
+  expect([before.cflags, HID_RE.test(before.cdone)]).toEqual([14, true])
   await ($ as any).session.end({ sessionId: 'sess-1', reason: 'clear' })
   await w.clock.settle()
   const after = await cmdState($, w)
-  expect([after.cflags, 'cdone' in after, HID_RE.test(after.cid), after.cid !== before.cid]).toEqual([4, false, true, true])
+  // the stop's act is still pending: a clear keeps the slot, so the pending bit (2) stays with the remote mark (4)
+  expect([after.cflags, 'cdone' in after, HID_RE.test(after.cid), after.cid !== before.cid]).toEqual([6, false, true, true])
 })
 
 test('commands hook: a rejected act is not retried, and the slot is cleared', async ($, on) => {
   const w = cmdWire(on, { submitFails: true })
   await cmdReady($, w)
   const id = await cidNow($, w)
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
   await w.clock.advance(60_000)
   await w.clock.settle()
   expect(submitsOf(w).length).toBe(1)
   const st = await cmdState($, w)
   expect([st.cdone, 'cflags' in st]).toEqual([id, false])
+  expect(w.logs).toEqual([])
 })
 
-test('commands hook: nothing of a command is stored in $.state or logged, and no text of a reply is submitted', async ($, on) => {
+test('commands hook: nothing of a command that acts is stored in $.state or logged', async ($, on) => {
   const w = cmdWire(on)
   await cmdReady($, w)
   const id = await cidNow($, w)
-  await tapCmd(w, 'summary', id)
+  await tapCmd(w, 'quiet', id)
+  expect(w.saved).toBeDefined()
   expect(JSON.stringify(w.saved)).not.toContain(id)
   for (const k of ['cid', 'cdone', 'cflags', 'hold', 'pending']) expect(JSON.stringify(w.saved)).not.toContain(k)
+  expect(submitsOf(w).length).toBe(1)
+  expect(w.logs).toEqual([])
 })
 
 test('commands hook: a permit answered from the phone (the busy word it raises) leaves the id: the id made after the question is the one the sends after it carry', async ($, on) => {

@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.15.0'
+export const MOD_VERSION = '1.16.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -403,9 +403,9 @@ export const handoffOffer = (p: OfferIn): boolean =>
 
 // ---------------------------------------------------------------- commands from the phone
 
-// The twelve words a command can be, in the order a list of them is shown. Only a word and an id travel from the phone; what
+// The five words a command can be, in the order a list of them is shown. Only a word and an id travel from the phone; what
 // the mod then submits or runs is one of the constants below, never text from the app, the network or a reply.
-export const COMMAND_WORDS = ['summary', 'progress', 'pause', 'stop', 'resume', 'continue', 'quiet', 'notify', 'compact', 'prepare', 'remote', 'exit'] as const
+export const COMMAND_WORDS = ['stop', 'continue', 'quiet', 'notify', 'remote'] as const
 export type CommandWord = (typeof COMMAND_WORDS)[number]
 export const isCommandWord = (v: unknown): v is CommandWord => typeof v === 'string' && (COMMAND_WORDS as readonly string[]).includes(v)
 
@@ -416,55 +416,27 @@ export const CC_MIN_COMMAND_VERSION = '2.1.341'
 export const STOP_WAIT_MS = 2000
 export const STOP_WAIT_ROUNDS = 5
 
-// The prompts the mod submits as the user's (asUser), each a constant. The summary asks for a short status report and
-// then tells the session to carry on with the task.
-export const SUMMARY_TEXT = [
-  'Pause and give me a quick status check on the task you\'re working on. Keep it under 150 words, plain language, in exactly this format:',
-  '',
-  '**Task:** One sentence: what you\'re working on and the end goal.',
-  '**Done:** 3–5 short bullets of what\'s finished (results, not process).',
-  '**Now:** What you were in the middle of.',
-  '**Left:** Short bullets of the remaining steps.',
-  '**Progress:** Rough % complete, and what it\'s based on (e.g. "4 of 7 steps").',
-  '**Time so far:** Work this out from message timestamps, tool output or the system date if you can see them. If you can\'t measure it, write "Unknown". Don\'t guess.',
-  '**Time left:** A rough estimate (in minutes or number of turns) plus your confidence: low, medium or high.',
-  '**Blockers:** Anything you need from me, or "None".',
-  '',
-  'Be candid. Say so if anything failed, got skipped, or you\'re unsure about it.',
-  '',
-  'Then carry on with the task.',
-].join('\n')
-export const PROGRESS_TEXT = 'Reply with one line only: your progress on the task as a percentage, and what it is based on (for example "4 of 7 steps"). Then carry on with the task.'
-export const PAUSE_TEXT = 'Finish the step you are on, then stop and wait until I say resume. Do not start the next step.'
+// The prompts the mod submits as the user's (asUser), each a constant.
 export const STOP_TEXT =
   'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.'
-export const RESUME_TEXT = 'resume'
 export const CONTINUE_TEXT = 'continue'
 export const QUIET_TEXT = "Don't send me push notifications from now on, until I say you may again. Keep working as before."
 export const NOTIFY_TEXT = 'You may send me push notifications again when something needs me.'
-export const PREPARE_TEXT =
-  'Prepare a handoff to a new session now, as your instructions for a handoff describe: save what the next session needs, write down where things stand and the exact next step, and give me the prompt that starts it.'
-
-// The words that are a prompt (submitted with asUser), and the text of each. stop is its own act; the three command words
-// run a slash command, by this name
+// The words that are a prompt (submitted with asUser), and the text of each. stop is its own act; remote runs a slash
+// command, by this name
 export const PROMPT_TEXTS = {
-  summary: SUMMARY_TEXT,
-  progress: PROGRESS_TEXT,
-  pause: PAUSE_TEXT,
-  resume: RESUME_TEXT,
   continue: CONTINUE_TEXT,
   quiet: QUIET_TEXT,
   notify: NOTIFY_TEXT,
-  prepare: PREPARE_TEXT,
 } as const
 export type PromptWord = keyof typeof PROMPT_TEXTS
 export const isPromptWord = (w: unknown): w is PromptWord => typeof w === 'string' && Object.prototype.hasOwnProperty.call(PROMPT_TEXTS, w)
-export const COMMAND_RUNS = { compact: 'compact', remote: 'remote-control', exit: 'exit' } as const
+export const COMMAND_RUNS = { remote: 'remote-control' } as const
 export type RunWord = keyof typeof COMMAND_RUNS
 export const isRunWord = (w: unknown): w is RunWord => typeof w === 'string' && Object.prototype.hasOwnProperty.call(COMMAND_RUNS, w)
 
-// The hold: a pause or a stop holds the session until the matching word or the user's own typing at the Mac
-export type Hold = 'none' | 'paused' | 'stopped'
+// The hold: a stop holds the session until continue or the user's own typing at the Mac
+export type Hold = 'none' | 'stopped'
 // The act that has not settled: its word and its number (acts are numbered, so that an act that settles after a stop took the
 // slot leaves the stop's pending alone)
 export type Pending = { word: CommandWord; n: number }
@@ -473,8 +445,8 @@ export type Pending = { word: CommandWord; n: number }
 // prompt of his own or the session's end takes it down)
 export type Guard = { abort: (turnId: string) => void; n: number; expired: boolean }
 
-// What the mod keeps of a session's commands, in module memory only (never in $.state, never logged; only the three keys of the
-// update carry any of it): cid the id offered now, or none; cdone the last id the mod acted on; hold; remote the mark that
+// What the mod keeps of a session's commands, in module memory only (never in $.state; only the three keys of the update
+// and a refused word's debug line carry any of it): cid the id offered now, or none; cdone the last id the mod acted on; hold; remote the mark that
 // Remote Control was turned on; pending; acts and counter raised for every act and every id made (an id is never reused);
 // turn the main turn's id, from its turn.start to its turn.complete; guard a stop's guard
 export type Cmd = {
@@ -508,7 +480,7 @@ export const endCmd = (c: Cmd): void => {
 }
 
 // A command id: 16 lowercase hex digits, FNV-1a 64 of the session, the time, a per-process counter and the word command, as a
-// handoff's id is made. Kept in memory only.
+// handoff's id is made. Kept in memory only, but for a refused word's debug line (runCommand).
 export const commandIdOf = (p: { sessionId: string; nowS: number; counter: number }): string =>
   fnv1a64([p.sessionId, String(p.nowS), String(p.counter), 'command'].join('\x1f'))
 
@@ -529,24 +501,14 @@ export const commandAction = (word: unknown, s: CmdState): 'act' | 'refuse' => {
   const idle = !s.turnRuns
   const ok = (b: boolean): 'act' | 'refuse' => (b ? 'act' : 'refuse')
   switch (word) {
-    case 'summary':
-    case 'progress':
     case 'quiet':
       return ok(free && s.hold === 'none')
-    case 'pause':
-      return ok(free && s.turnRuns && s.hold === 'none')
     case 'stop':
-      return ok(!s.ask && (s.turnRuns || s.background) && s.pending !== 'compact' && s.pending !== 'stop')
-    case 'resume':
-      return ok(free && idle && s.hold === 'paused')
+      return ok(!s.ask && (s.turnRuns || s.background) && s.pending !== 'stop')
     case 'continue':
-      return ok(free && idle && s.hold !== 'paused')
+      return ok(free && idle)
     case 'notify':
       return ok(free)
-    case 'compact':
-    case 'prepare':
-    case 'exit':
-      return ok(free && idle && !s.background && s.hold === 'none')
     case 'remote':
       return ok(free && !s.remote && s.hold === 'none')
     default:
@@ -554,13 +516,11 @@ export const commandAction = (word: unknown, s: CmdState): 'act' | 'refuse' => {
   }
 }
 
-// The hold after a word is accepted: pause holds, stop holds (a stop on a paused session turns paused into stopped), resume and
-// continue end it, any other word leaves it
-export const holdAfter = (word: CommandWord, hold: Hold): Hold =>
-  word === 'pause' ? 'paused' : word === 'stop' ? 'stopped' : word === 'resume' || word === 'continue' ? 'none' : hold
+// The hold after a word is accepted: stop holds, continue ends it, any other word leaves it
+export const holdAfter = (word: CommandWord, hold: Hold): Hold => (word === 'stop' ? 'stopped' : word === 'continue' ? 'none' : hold)
 
-// The flags of the update: 1 paused, 2 a command pends, 4 the remote mark, 8 stopped (1 and 8 never both); 0 is not sent
-export const cflagsOf = (c: Cmd): number => (c.hold === 'paused' ? 1 : 0) | (c.pending !== null ? 2 : 0) | (c.remote ? 4 : 0) | (c.hold === 'stopped' ? 8 : 0)
+// The flags of the update: 1 paused (no word sets it now, kept so the bits do not move), 2 a command pends, 4 the remote mark, 8 stopped (1 and 8 never both); 0 is not sent
+export const cflagsOf = (c: Cmd): number => (c.pending !== null ? 2 : 0) | (c.remote ? 4 : 0) | (c.hold === 'stopped' ? 8 : 0)
 
 // The prompt a word submits: its constant, as the user's, entering the running turn (wait false) while the main turn runs
 export const promptArgs = (word: PromptWord, turnRuns: boolean): { text: string; asUser: true; wait?: false } => ({
@@ -1295,7 +1255,7 @@ export const parseReply = (text: unknown): Reply => {
 
 // The answer to GET /v1/wait: {"select":true} after a click on this session's row, {} when the app's hold ran out,
 // {"handoff":"<16 lowercase hex digits>"} (only that key) after a tap on this session's handoff button,
-// {"cmd":"<one of the twelve words>","id":"<16 lowercase hex digits>"} (only those two keys) after a tap on one of its command
+// {"cmd":"<one of the five words>","id":"<16 lowercase hex digits>"} (only those two keys) after a tap on one of its command
 // buttons; any other text, or one over 64 bytes, is bad
 export type WaitReply = 'select' | 'none' | 'bad' | { kind: 'handoff'; id: string } | { kind: 'cmd'; word: CommandWord; id: string }
 export const parseWaitReply = (text: unknown): WaitReply => {

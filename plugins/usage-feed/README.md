@@ -40,7 +40,7 @@ The mod does not run when Claude Code starts with `--safe-mode` or when its sett
 
 Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own folder
 (`~/Library/Containers/com.halfmarblellc.upmonitor/Data/m.sock`; the bundle ID keeps the app's earlier name).
-It sends only to the app on this Mac and writes nothing to disk. If you turn on the app's switch to send sessions to
+It sends only to the app on this Mac and writes nothing to disk itself. If you turn on the app's switch to send sessions to
 your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
 (Terminal or the desktop app), its Terminal tab position and whether its tab is the one in front, its context, cost, duration and prompt-cache figures, your
 usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), to your own iCloud.
@@ -104,8 +104,9 @@ For each session, about every 10 seconds and at each change:
 - while the session can take a command from your iPhone (below), and only to a devTopBars that said `"cmds": 1`, which it
   does only while its switch "Send commands from your iPhone" is on: an id of 16 hex digits the mod makes for the
   command it would take now (`cid`), the id of the last command it acted on (`cdone`), and a number whose bits say
-  that the session is paused (1), that a command of the mod's own has not finished (2), that Remote Control is on
-  (4) or that the session is stopped (8) (`cflags`, sent while it is not 0). They are kept in the mod's memory only;
+  that the session is paused (1, never set since 1.16.0), that a command of the mod's own has not finished (2), that Remote Control is on
+  (4) or that the session is stopped (8) (`cflags`, sent while it is not 0). They are kept in the
+  mod's memory only, but for the debug line about a refused command ("Commands from your iPhone", below);
 - whether the mod can read Terminal's tab titles (`reads_tabs`, below) and whether it can run an update (`can_update`, in
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
@@ -305,23 +306,18 @@ the conversation is cleared and Claude Code gets the word `go` alone. The cleare
 
 ### Commands from your iPhone
 
-Since 1.14.0, devTopBars can pass one of twelve commands from a button on your iPhone to one session, when its switch
+Since 1.14.0, devTopBars can pass a command from a button on your iPhone to one session, when its switch
 "Send commands from your iPhone" is on (off by default; it needs "Answer questions from your iPhone", which needs the
 switch that sends your sessions to your iPhone) and
 the session runs in Apple's Terminal (the same check as for a click on a session's row, above) on Claude Code 2.1.341
 or later. devTopBars says so in its reply to the mod's update with `"cmds": 1`.
 
 **Only a word and an id travel.** devTopBars answers the session's `GET /v1/wait` with
-`{"cmd":"<word>","id":"<the id>"}`: those two keys, the word one of the twelve below, the id 16 lowercase hex digits.
+`{"cmd":"<word>","id":"<the id>"}`: those two keys, the word one of the five below, the id 16 lowercase hex digits.
+Since 1.16.0 the words are these five; the other seven that devTopBars once sent are refused.
 Any other reply is refused whole. What the mod then submits or runs is a constant in its source: nothing from
 devTopBars, from the network or from a reply is ever submitted. The words, and what each does:
 
-- `summary`: submits a prompt that asks for a short status report in a fixed format, and says to carry on with the task
-  afterwards. `progress`: submits a prompt that asks for one line, the progress as a percentage and what it is based on,
-  and says to carry on.
-- `pause`: submits a prompt that asks the session to finish the step it is on, then stop and wait until told `resume`.
-  It is accepted only while a turn runs. `resume` submits the word `resume`; it is accepted only while the session is
-  paused and idle. `continue` submits the word `continue`.
 - `stop`: aborts the turn that runs, then, once two seconds have passed with no new turn begun and none still running
   (ten at most), submits a prompt that asks the session to stop any background command it started in that turn and to
   wait until told `continue`. Aborting a turn ends the turn but leaves a command that was running to carry on in the
@@ -332,10 +328,10 @@ devTopBars, from the network or from a reply is ever submitted. The words, and w
   submitted, under the same watch. The watch ends at the latest twenty seconds after the stop. If you send a prompt
   of your own before the stop prompt is sent (typed at the Mac, or by Remote Control or another client), the watch ends,
   your turn runs, and the stop prompt is not sent.
+- `continue` submits the word `continue`; it is accepted only while no turn runs, and it ends a stop's hold.
 - `quiet`: submits a prompt that asks the session not to send you push notifications until told otherwise; the
   session decides whether it obeys, and nothing in the mod blocks a tool call. `notify` submits the opposite.
-- `compact`, `remote` and `exit` run the slash commands `/compact`, `/remote-control` and `/exit`. `prepare` submits a
-  prompt that asks the session to prepare a handoff to a new session.
+- `remote` runs the slash command `/remote-control`.
 
 Every prompt is submitted as the user's (`asUser`); while a turn runs it enters that turn at its next step, and at
 idle it starts a turn of its own.
@@ -347,24 +343,29 @@ and when a command arrives (whether or not it acts). A tool call that asks nothi
 does not replace it; while a subagent's question or tool request is open none is offered, and a new one is made after it.
 So a tap made in one turn does nothing in the next. When a word arrives with the id held, the mod checks it again
 against the session as it stands: no question or tool request of the main thread open; and for each word whether a turn
-runs or background work is listed, whether the session is paused or stopped, and whether another command of the mod's
-own is still pending. `stop` is the one word that passes while another is pending (except `compact` and another
-`stop`). A word that does not fit is dropped, the id spent, and `cdone` is left as it was; one that acts sets `cdone`
+runs or background work is listed, whether the session is stopped, and whether another command of the mod's
+own is still pending. `stop` is the one word that passes while another is pending (except another `stop`).
+A word that does not fit is dropped, the id spent, and `cdone` is left as it was; one that acts sets `cdone`
 to its id. Where a prompt or command is submitted, the mod does not wait for it: the next command can arrive at once.
 `remote` is accepted once: the mod notes that Remote Control is on when its own `/remote-control` ends, or when a
 `/remote-control` is typed in the session, and never runs it a second time, since a second one opens a dialog that
 waits for someone at the Mac.
 
-**A pause or a stop holds the session.** After `pause` or `stop` the mod accepts only `resume` (after a pause),
-`continue` (after a stop), `stop` (while something still runs) and `notify`, until the hold ends. A hold ends with
-`resume` or `continue`, at a clear, at the session's end, or when you type a prompt at the Mac yourself. A message
+**A stop holds the session.** After `stop` the mod accepts only `continue` (while no turn runs), `stop` (while something still runs)
+and `notify`, until the hold ends. A hold ends with `continue`, at a clear, at the session's end, or when you type a prompt at the Mac yourself. A message
 from another session, a background task's notice and any other kind of prompt keep it. A hold lasts only as long as the
 model keeps to the prompt; it is the mod's own record that the session was told to wait, not something Claude Code
 enforces.
 
-Nothing of a command is logged or written to disk; the id, the hold and the marks are kept in the mod's memory, and a
-reload of the mod forgets them. A reloaded mod does not know a turn that was already running, so until the next turn
-begins it refuses `pause`, and `stop` unless background work is listed.
+The id, the hold and the marks are kept in the mod's memory, and a reload of the mod forgets them. The mod writes no
+log line for a word that acts. Since 1.16.0, when one of the five words is refused, because its id is not the one the
+mod holds or because the word does not fit the session, the mod gives Claude Code's debug log one line. It names the
+word and the id, and then either the id the mod holds (or that it holds none), or what the mod checked: whether a turn
+runs, whether background work is listed, whether a question or tool request of the main thread is open, the hold,
+whether Remote Control is on, and the earlier word still pending, if any. It holds no text of a prompt, a reply, a
+question or a shell command. Claude Code writes that log to disk only while its debug logging is on (`--debug`, or
+`/debug` in a session). A reloaded mod does not know a turn that was already running, so until the next turn begins it
+refuses `stop` unless background work is listed.
 
 ## Updates
 
@@ -404,7 +405,8 @@ the mod only observes: it passes every event on as it received it and never answ
 It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`,
 `$.prompt.submit` for the handoff's `go` and for a command's prompt, `$.turn.abort` and `$.command.run` for a command,
 and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
-above, `$.process.run`. It also listens to the prompts and slash commands of the session, reading only a prompt's or a
+above, `$.process.run`, and, since 1.16.0, `$.ui.log` for the one debug line about a refused command ("Commands from your
+iPhone" above). It also listens to the prompts and slash commands of the session, reading only a prompt's or a
 slash command's origin kind (to end a hold when you type, and, since 1.15.0, to start the time spent at a slash command
 you type that runs a turn), whether a prompt entered (since 1.15.0; never the reason Claude Code gives when it did not),
 and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
@@ -500,6 +502,10 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.16.0**: devTopBars can pass five commands from your iPhone, not twelve: `stop`, `continue`, `quiet`, `notify` and
+  `remote`. The mod no longer accepts `summary`, `progress`, `pause`, `resume`, `compact`, `prepare` or `exit`, and submits
+  no prompt for them. When it refuses one of the five, it gives Claude Code's debug log one line, which Claude Code
+  keeps only while its debug logging is on: the word, the id, and the id it holds or what it checked.
 - **1.15.0**: a slash command you type that runs a turn starts the time spent, as a typed prompt does; one that runs
   none does not. A prompt that does not enter (a hook blocks it) no longer leaves the session marked busy when it was
   at rest, and no longer leaves behind the note that it came at rest, which a later prompt could take. Past 64 agents

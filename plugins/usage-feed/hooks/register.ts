@@ -299,7 +299,8 @@ type Ctx = {
   // it is. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
   hand: Hand
   // What the mod keeps of a session's commands from the phone: the id on offer, the last one acted on, the hold, the remote mark,
-  // the act that pends, the main turn's id. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
+  // the act that pends, the main turn's id. Module memory only, never in $.state; only the three keys of the
+  // update and a refused word's debug line (runCommand) carry any of it (pure parts in model.ts)
   cmd: Cmd
   // The engine's clock less this process's: the session.append hook calls no `$`, so it tells the time by Date.now() plus this,
   // which the hooks and sends that read $.clock.now() set (the two agree to the millisecond outside a test)
@@ -650,14 +651,15 @@ const stopAct = async ($: EngineInterface, ctx: Ctx, turn: string | null): Promi
 }
 
 // A tap on the phone's command button reached this session's wait loop with a word and an id. In the one-at-a-time section, in
-// this order and awaiting only the reads: an id that is not the one held ends here (nothing changes, nothing is sent); else the id
+// this order and awaiting only the reads: an id that is not the one held ends here (nothing changes, nothing is sent, and one
+// line goes to Claude Code's debug log); else the id
 // is spent (the next is made at the next send); the word is looked up in the table (commandAction) and, if it refuses, a send
-// follows and that is all; if it acts, the act gets a number and the slot, the id is kept as the one acted on (cdone), the hold
+// follows, with a debug line of the state read, and that is all; if it acts, the act gets a number and the slot, the id is kept as the one acted on (cdone), the hold
 // is set as the word says (set here, not in the act, so that a stop that comes meanwhile cannot be turned back), and a send
 // follows, carrying the new id, the flags and cdone. The act itself runs after the section, not awaited by the wait loop:
 // a prompt (the word's constant, as the user's, entering the turn while one runs), a slash command, or a stop (stopAct). When it
 // settles, resolved or rejected, the slot is cleared in a section of its own, but only while it still holds that act's number;
-// a rejected act is not retried, and nothing is logged. A remote command that resolved sets the remote mark.
+// a rejected act is not retried, and a word that acts gets no debug line. A remote command that resolved sets the remote mark.
 const runCommand = async ($: EngineInterface, ctx: Ctx, word: CommandWord, id: string): Promise<void> => {
   if (ctx.closed) return
   const c = ctx.cmd
@@ -666,7 +668,10 @@ const runCommand = async ($: EngineInterface, ctx: Ctx, word: CommandWord, id: s
     act = await serial(ctx, async () => {
       const snap = await getSnap($, ctx)
       const nowS = Math.floor(learnClock(ctx, await $.clock.now()) / 1000)
-      if (c.cid === null || c.cid !== id) return null
+      if (c.cid === null || c.cid !== id) {
+        $.ui.log(`command refused: ${word}, id ${id}: ${c.cid === null ? 'no id is held' : `the held id is ${c.cid}`}`, { to: 'debug' })
+        return null
+      }
       c.cid = null
       const state: CmdState = {
         turnRuns: c.turn !== null,
@@ -678,6 +683,7 @@ const runCommand = async ($: EngineInterface, ctx: Ctx, word: CommandWord, id: s
       }
       if (commandAction(word, state) !== 'act') {
         kick($, ctx)
+        $.ui.log(`command refused: ${word}, id ${id}: turnRuns=${state.turnRuns} background=${state.background} ask=${state.ask} hold=${state.hold} remote=${state.remote} pending=${state.pending ?? 'none'}`, { to: 'debug' })
         return null
       }
       const n = (c.acts += 1)
@@ -1450,7 +1456,7 @@ export const register: Register = (on, options) => {
     // the engine does not know the event: the mod goes on without commands
   }
   // A prompt of the main thread: only the agent id and the origin's kind are read, for the hold (noteCmdPrompt): his own typing
-  // at the Mac ends a pause or a stop, any other kind keeps it. The mod's own submits raise none. Of the engine's answer only
+  // at the Mac ends a stop's hold, any other kind keeps it. The mod's own submits raise none. Of the engine's answer only
   // whether it holds a `drop` string is read (the prompt did not enter), never the string. An observer.
   try {
     on('prompt.submit', async ($, e, next) => {
