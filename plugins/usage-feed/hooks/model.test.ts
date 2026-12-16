@@ -377,7 +377,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.16.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.17.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -393,7 +393,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.16.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.17.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1117,7 +1117,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.16.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.17.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2193,7 +2193,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.16.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.17.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2234,7 +2234,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.16.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.17.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -4334,6 +4334,51 @@ test('percentOf: the last such line wins, and only 200 lines of at most 16,000 u
   expect(percentOf(`${'y'.repeat(16_000)}\n30% - 3/10`)).toBe(null)
 })
 
+test('percentOf: a line that leads with "Progress" and holds a count gives its first percentage', () => {
+  expect(percentOf('Progress: 3/8 tasks (38%).')).toBe(38)
+  expect(percentOf('**Progress: 3/8 tasks (38%).** The suite has finished 58 of 62 entries (94%).')).toBe(38)
+  expect(percentOf('**Progress: about 50%, 4 of 8 steps (reasoned, not measured).**')).toBe(50)
+  expect(percentOf('**Progress:** task 3 of 5 (the gate), about 60% overall (reasoned).')).toBe(60)
+  expect(percentOf('Progress is 50% (2 of 4 tasks).')).toBe(50)
+  expect(percentOf('progress: 0/4 tasks (0%)')).toBe(0)
+  expect(percentOf('- Progress: 5/5 steps, 100%')).toBe(100)
+  expect(percentOf('Some words\nProgress: 1/1 lookup (100%)\nmore words')).toBe(100)
+})
+
+test('percentOf: a "Progress" line needs a count after the word, a whole percentage of 0 to 100, and the word first', () => {
+  expect(percentOf('Progress: about 90%.')).toBe(null)
+  expect(percentOf('Progress: task 2 is about 99% done.')).toBe(null)
+  expect(percentOf('Progress: 3/8 tasks.')).toBe(null)
+  expect(percentOf('Progress: 3/8 tasks (101%).')).toBe(null)
+  expect(percentOf('Progress: 3/8 tasks (1000%).')).toBe(null)
+  expect(percentOf('Progress: 12.5% of 3/8 tasks')).toBe(null)
+  expect(percentOf('Progress: 1,000% of 3/8 tasks')).toBe(null)
+  expect(percentOf('Still at 10% progress (1 of 7 tasks)')).toBe(null)
+  expect(percentOf('The progress is 40% - 2/5')).toBe(null)
+  expect(percentOf('Progressive: 3/8 (38%)')).toBe(null)
+  expect(percentOf('3/8 Progress: 38%')).toBe(null)
+  // a file or a marker named with the word is not the word
+  expect(percentOf('- `progress.log` holds 10% steps; 1 of 2 bullets read')).toBe(null)
+  expect(percentOf('PROGRESS-BAR: 30%, 633/2,111')).toBe(null)
+})
+
+test('percentOf: on a "Progress" line a percentage marked "overall" or "of the request" comes before the first', () => {
+  expect(percentOf('Progress: 2 of 3 tasks done; the help paragraph is about 30%, so about 75% overall.')).toBe(75)
+  expect(percentOf('Progress: 1 of 12 series runs done (8%), 58% of the request.')).toBe(58)
+  expect(percentOf('Progress: 3/8 tasks (38%), 40% Overall')).toBe(40)
+  // the first marked one, and the bound is checked on the one chosen
+  expect(percentOf('Progress: 1/4 (10%), 20% overall, 30% overall')).toBe(20)
+  expect(percentOf('Progress: 1/4 tasks (10%), 150% overall')).toBe(null)
+  // with none marked, the first is taken, even where it is a part's
+  expect(percentOf('Progress: task 5 is about 40% done, 4 of 6 tasks')).toBe(40)
+})
+
+test('percentOf: both forms together, the last line read wins', () => {
+  expect(percentOf('20% - 1/5\nProgress: 2/5 tasks (40%)')).toBe(40)
+  expect(percentOf('Progress: 2/5 tasks (40%)\n60% - 3/5')).toBe(60)
+  expect(percentOf('Progress: 2/5 tasks (40%)\nProgress: about 90%.')).toBe(40)
+})
+
 // ---------------------------------------------------------------- pure: stepOf
 
 type Calls = Map<string, Call>
@@ -4904,7 +4949,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.16.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.17.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5019,7 +5064,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.16.0')
+  expect(b.mod).toBe('1.17.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -6096,7 +6141,18 @@ const handWire = (on: any, o: HandOpts = {}) => {
     commands.push(e)
     return {}
   })
-  return { ...w, waits, order, loads, submits, commands }
+  // saved is read from the harness each time: a spread would copy its value at this moment, undefined
+  return {
+    ...w,
+    get saved() {
+      return w.saved
+    },
+    waits,
+    order,
+    loads,
+    submits,
+    commands,
+  }
 }
 type HW = ReturnType<typeof handWire>
 // The latest update sent to the release ID (the held GET /v1/wait is the latest entry of `sent` after a tap)
@@ -6582,6 +6638,7 @@ test('handoff hook: nothing of a reply or of a tool\'s output is sent, stored in
   const id = await goTurn($, w, `${secret} Type \`/clear\`, then \`go\`.`, `${secret}\n${HANDOFF_LINE}\n${secret}\n`)
   expect(HID_RE.test(id ?? '')).toBe(true)
   expect(w.sent.some(s => JSON.stringify(s.body).includes(secret))).toBe(false)
+  expect(w.saved).toBeDefined()
   expect(JSON.stringify(w.saved)).not.toContain(secret)
   expect(JSON.stringify(w.saved)).not.toContain(id!)
   expect(JSON.stringify(w.saved)).not.toContain('hid')
@@ -7235,7 +7292,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.16.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.17.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7543,7 +7600,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.16.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.17.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7658,7 +7715,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.16.0')
+  expect(cmdPost(w).mod).toBe('1.17.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7675,7 +7732,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.16.0')
+  expect(b.mod).toBe('1.17.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })

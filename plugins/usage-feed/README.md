@@ -115,7 +115,7 @@ It sends no prompt text, no transcript and no file contents. While the app asks 
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, and keeps that number only. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -129,7 +129,9 @@ to your iPhone" is on), each update also carries, inside `state`, after the keys
   the agent or the thinking began. The main thread's call comes first; while only agents work, the call of an agent that
   has one open longest; a session that waits at a question or a permission has none.
 - `prompt`: the second your prompt came (`at`) and, when the session stated in a reply a line that starts with a whole
-  percentage and holds a count ("40% - 2/5"), that number (`pct`) and the second it was stated (`pct_at`). A prompt is
+  percentage and holds a count ("40% - 2/5"), or one that starts with the word "Progress" and holds a count
+  ("Progress: 3/8 tasks (38%)"), whose first whole percentage marked "overall" or "of the request" is taken, else its
+  first, 0 to 100, that number (`pct`) and the second it was stated (`pct_at`). A prompt is
   your own typed prompt, a slash command you type that runs a turn (since 1.15.0, measured in a terminal on Claude Code
   2.1.345 with a plugin's command; one that runs none, such as `/model` or `/clear`, starts none), a `claude -p` prompt, or Remote Control's or a host's; it is kept across the short rests between an agent's stop and the
   next turn, is not sent while the session is at rest (the main thread idle, no agent at work or waiting, no background work marked; an agent at work for more than two hours is not counted), and is dropped
@@ -502,6 +504,10 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.17.0**: the percentage a session states is also read from a line that starts with the word "Progress" and holds a
+  count, as "Progress: 3/8 tasks (38%)": the first whole percentage after the word marked "overall" or "of the
+  request", else the first one, which can be a part's ("task 5 is about 40% done"). A line that starts with the
+  percentage is read as before.
 - **1.16.0**: devTopBars can pass five commands from your iPhone, not twelve: `stop`, `continue`, `quiet`, `notify` and
   `remote`. The mod no longer accepts `summary`, `progress`, `pause`, `resume`, `compact`, `prepare` or `exit`, and submits
   no prompt for them. When it refuses one of the five, it gives Claude Code's debug log one line, which Claude Code

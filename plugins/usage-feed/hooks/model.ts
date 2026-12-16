@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.16.0'
+export const MOD_VERSION = '1.17.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -1584,15 +1584,33 @@ export const stepLabel = (toolName: unknown, input: unknown): { tool: string; de
 }
 
 // A stated percentage: in the first PERCENT_LINES_MAX lines (PERCENT_UNITS_MAX units at most) of a text, the lines that
-// lead, after Markdown marks, with a whole number 0 to 100 and "%" and hold a count ("a/b" or "a of b"); the last such line
-// gives the number, else null. Nothing else of the text is kept.
+// lead, after Markdown marks, with a whole number 0 to 100 and "%" and hold a count ("a/b" or "a of b"), or that lead with
+// the word "Progress" and hold a count after it ("Progress: 3/8 tasks (38%)", "Progress: about 50%, 4 of 8 steps"); the
+// last such line gives the number, else null. Nothing else of the text is kept. On a "Progress" line the number is the
+// first whole percentage after the word that is marked "overall" or "of the request", else the first one; a line whose
+// chosen percentage is over 100 gives none. The first is not always the whole: "Progress: task 5 is about 40% done, 4 of
+// 6 tasks" gives 40.
 const PERCENT_LEAD = /^[\s*_#>`\-\[\(]*?(\d{1,3})\s?%/
 const PERCENT_COUNT = /(\d{1,4}(?:,\d{3})?)\s?(?:\/|of(?: about| the plan.s)?)\s?(\d{1,4}(?:,\d{3})?)/
+const PERCENT_PROGRESS = /^[\s*_#>`\-\[\(]*?progress\b(?![.\-]\w)/i
+const PERCENT_FIRST = /(?<![\d.,])(\d{1,3})\s?%/
+const PERCENT_WHOLE = /(?<![\d.,])(\d{1,3})\s?%\s*(?:overall|of the request)\b/i
+const progressPercent = (line: string): number | null => {
+  const word = PERCENT_PROGRESS.exec(line)
+  if (word === null) return null
+  const rest = line.slice(word[0].length)
+  const m = PERCENT_WHOLE.exec(rest) ?? PERCENT_FIRST.exec(rest)
+  return m !== null && Number(m[1]) <= 100 && PERCENT_COUNT.test(rest) ? Number(m[1]) : null
+}
 export const percentOf = (text: string): number | null => {
   let found: number | null = null
   for (const line of text.slice(0, PERCENT_UNITS_MAX).split('\n').slice(0, PERCENT_LINES_MAX)) {
     const m = PERCENT_LEAD.exec(line)
     if (m !== null && Number(m[1]) <= 100 && PERCENT_COUNT.test(line)) found = Number(m[1])
+    else {
+      const p = progressPercent(line)
+      if (p !== null) found = p
+    }
   }
   return found
 }
