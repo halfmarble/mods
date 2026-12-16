@@ -28,6 +28,12 @@ else, just answer.
 4. PROGRESS LINE, in bold: "Progress: <done>/<total> tasks (<percent>%)." A row that
    groups tasks counts as the tasks in it. Never invent a smooth number; elapsed time is
    not progress. If you cannot tell how far along a task is, say so and why.
+   While your turn goes on, at each 10% step, also state it as a Bash call of its own,
+   \`echo 'Progress: <done>/<total> tasks (<percent>%)'\`, in the same message as your
+   next tool call and after it: single quotes, nothing chained, and no quote, $, backtick
+   or backslash in the line. A reply in the middle of a turn can be kept as a summary
+   that drops the line; the call keeps it. The reply that ends your turn sends no echo and
+   keeps the bold line.
 
 5. TASK TABLE, a markdown table with exactly these columns:
    | # | Task | State | Time left (reasoned) |

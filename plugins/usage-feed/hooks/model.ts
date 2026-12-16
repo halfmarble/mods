@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.18.0'
+export const MOD_VERSION = '1.19.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -1646,6 +1646,20 @@ export const percentOf = (text: string): number | null => {
   return found
 }
 
+// A percentage stated on purpose as a call (1.19.0): the line of a Bash call whose whole command is `echo '<line>'` or
+// `echo "<line>"`, with no quote of either kind, `$`, backtick, backslash or newline in the line, only spaces or tabs
+// around and between the words, and at most PROGRESS_CALL_MAX units in the command; else null (another tool, an
+// unquoted, chained or prefixed echo, a script of more than one line). The
+// caller reads the line with percentOf and keeps only the number, as for a reply's line. A session's mid-turn reply can be
+// filed as a summarized thinking block that drops its numbers, while a call's input arrives as written.
+export const PROGRESS_CALL_MAX = 400
+const PROGRESS_CALL = /^[ \t]*echo[ \t]+(?:'([^'"`$\\\n]*)'|"([^'"`$\\\n]*)")[ \t]*$/
+export const progressCallOf = (toolName: unknown, input: unknown): string | null => {
+  if (toolName !== 'Bash' || !isObj(input) || typeof input.command !== 'string' || input.command.length > PROGRESS_CALL_MAX) return null
+  const m = PROGRESS_CALL.exec(input.command)
+  return m === null ? null : (m[1] ?? m[2] ?? null)
+}
+
 // The session's task table, read from the Markdown of a main-thread reply: a table whose header is "| # | Task | State | Time
 // left (...) |" (the parenthetical, and the case, free), its separator line, and the lines after it that start with "|". The LAST
 // such table in the text wins, and a table with no body row is none. The bold Progress line within the 12 lines above its
@@ -1917,6 +1931,13 @@ export const noteRow = (p: Progress, e: Row, asked: boolean, nowMs: number): voi
         p.calls.delete(b.id)
         p.calls.set(b.id, { loop, tool: label.tool, detail: label.detail, at: nowMs, n: (p.serial += 1) })
         while (p.calls.size > STEP_CALLS_MAX) p.calls.delete(p.calls.keys().next().value as string)
+        // A main Bash call of the shape progressCallOf reads states the prompt's percentage, as a reply's line does
+        const line = main && p.prompt !== null ? progressCallOf(b.name, b.input) : null
+        const pct = line === null ? null : percentOf(line)
+        if (p.prompt !== null && pct !== null) {
+          p.prompt.pct = pct
+          p.prompt.pctAt = nowMs
+        }
       } else if (b.type === 'text' && main && typeof b.text === 'string') {
         const t = tasksOf(b.text)
         if (t !== null) p.tasks = { text: t, at: nowMs }
