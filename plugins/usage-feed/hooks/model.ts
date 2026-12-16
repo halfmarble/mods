@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.17.0'
+export const MOD_VERSION = '1.18.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -719,7 +719,8 @@ export const buildRecord = (r: RecordIn) => {
 // current step and the prompt's progress (progressOf), given by the caller only for an app whose reply said "steps", and last
 // in state, so that the keys before them keep their bytes. extra.hid: the id of the handoff on offer, given only for an app whose
 // reply said "hand", after the keys above. extra.cid, extra.cdone and extra.cflags: the command id on offer, the last one acted on and the
-// flags (cflagsOf, sent only while not 0), given only for an app whose reply said "cmds", last in state.
+// flags (cflagsOf, sent only while not 0), given only for an app whose reply said "cmds", after the keys above.
+// extra.tasks: the session's task table, {text, at} (tasksOf), given only for an app whose reply said "tasks", last in state.
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -728,7 +729,7 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
-  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number } = {},
+  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number; tasks?: TasksOut | null } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
@@ -754,6 +755,7 @@ export const buildUpdate = (
     ...(extra.cid != null ? { cid: extra.cid } : {}),
     ...(extra.cdone != null ? { cdone: extra.cdone } : {}),
     ...(extra.cflags != null && extra.cflags !== 0 ? { cflags: extra.cflags } : {}),
+    ...(extra.tasks != null ? { tasks: extra.tasks } : {}),
   },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
@@ -813,7 +815,7 @@ const isPermit = (a: Ask | null | undefined): a is Ask & { kind: 'permission' } 
 // The update with the main thread's permission stripped to its tool's name; the same object when it carries no more
 const withoutPermit = (u: Update): Update => (isPermit(u.state.ask) ? { ...u, state: { ...u.state, ask: bare(u.state.ask) } } : u)
 
-// The text to post, cut to the wire's question length. Past its body limit, in this order: without tabs (counted by the
+// The text to post, cut to the wire's question length. Past its body limit, in this order: without the task table; without tabs (counted by the
 // caller); the subagents' questions cut to 300 units; without the subagents' asks; the main thread's questions cut to one
 // length, the longest that fits (found by halving), none shorter than a cut ending in "…"; last, the main thread's question
 // sent with no questions. A permission's tool name stays; a permit's text is never cut: an app that has not said it takes
@@ -828,8 +830,12 @@ export const updateText = (u1: Update, wire: AskWire = WIRE_LEGACY): { text: str
   const u = cutAsks(u0, wire.questionMax)
   const text = JSON.stringify(u)
   if (fits(text)) return { text, droppedTabs: false }
-  const { tabs: _t, ...rest } = u
-  const droppedTabs = u.tabs !== undefined
+  // The task table is the largest optional key: it goes first, before the tabs
+  const { tasks: _k, ...stateNoTasks } = u.state
+  const uk = (u.state.tasks === undefined ? u : { ...u, state: stateNoTasks }) as Update
+  if (uk !== u && fits(JSON.stringify(uk))) return { text: JSON.stringify(uk), droppedTabs: false }
+  const { tabs: _t, ...rest } = uk
+  const droppedTabs = uk.tabs !== undefined
   const noTabs = JSON.stringify(rest)
   if (fits(noTabs)) return { text: noTabs, droppedTabs }
   const restUpdate = rest as Update
@@ -863,6 +869,18 @@ export const updateText = (u1: Update, wire: AskWire = WIRE_LEGACY): { text: str
 export const buildEnd = (seq: number, sessionId: string) => ({ v: WIRE_VERSION, kind: 'end' as const, seq, mod: MOD_VERSION, session_id: sessionId })
 
 // The session's snapshot after /clear or a resume: the same process under a new id, main idle, no agents, no name
+// The snapshot with the task-table prompt on or off (/usage-feed-tasks); null when it is so already
+export const applyTasksPrompt = (snap: UsageFeedSnap, on: boolean): UsageFeedSnap | null => ((snap.tasksPrompt ?? false) === on ? null : { ...snap, tasksPrompt: on })
+
+// What /usage-feed-tasks does with its argument: 'on', 'off', or null for anything else (a usage line is then shown)
+export const tasksArg = (args: unknown): 'on' | 'off' | null => {
+  const a = typeof args === 'string' ? args.trim().toLowerCase() : ''
+  return a === 'on' || a === 'off' ? a : null
+}
+export const TASKS_USAGE = 'usage-feed: /usage-feed-tasks on | off  (adds to, or removes from, this session\'s prompt the request to report its tasks as a table for your iPhone)'
+export const TASKS_ON_NOTE = 'The task table is on: from now on, report with the task table when you finish a task, when you stop to wait, and when you are asked where you are.'
+export const TASKS_OFF_NOTE = 'The task table prompt is off.'
+
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false })
 
 // ---------------------------------------------------------------- what a waiting session asks, and where it runs
@@ -1225,16 +1243,17 @@ export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind 
 // permits: its "asks" is an integer of 4 or more: it also takes a permit's text, folder and id, and serves its answer.
 // steps: its "steps" is an integer of 1 or more (it then wants state.step and state.prompt); present only when so, so that
 // every reply that does not say it parses as it did before 1.10.0. The limit is REPLY_MAX_BYTES, not ASK_TEXT_MAX_BYTES.
+// tasks: its "tasks" is an integer of 1 or more (it then takes state.tasks, the session's task table); present only when so
 // hand: its "hand" is an integer of 1 or more (it then takes state.hid and may answer a wait with a handoff); present only when so.
 // cmds: its "cmds" is an integer of 1 or more (it then takes state.cid, state.cdone and state.cflags and may answer a wait with a command); present only when so.
-export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; hand?: true; cmds?: true }
+export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; tasks?: true; hand?: true; cmds?: true }
 export const parseReply = (text: unknown): Reply => {
   const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false, permits: false }
   if (typeof text !== 'string' || utf8(text).length > REPLY_MAX_BYTES) return none
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return none
-    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; hand?: unknown; cmds?: unknown }
+    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; tasks?: unknown; hand?: unknown; cmds?: unknown }
     return {
       tabs: o.tabs === true,
       wait: o.wait === true,
@@ -1243,6 +1262,7 @@ export const parseReply = (text: unknown): Reply => {
       answers: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 3,
       permits: typeof o.asks === 'number' && Number.isInteger(o.asks) && o.asks >= 4,
       ...(typeof o.steps === 'number' && Number.isInteger(o.steps) && o.steps >= 1 ? { steps: true as const } : {}),
+      ...(typeof o.tasks === 'number' && Number.isInteger(o.tasks) && o.tasks >= 1 ? { tasks: true as const } : {}),
       ...(typeof o.hand === 'number' && Number.isInteger(o.hand) && o.hand >= 1 ? { hand: true as const } : {}),
       ...(typeof o.cmds === 'number' && Number.isInteger(o.cmds) && o.cmds >= 1 ? { cmds: true as const } : {}),
     }
@@ -1443,12 +1463,19 @@ export const REST_KEEP_MS = 60000
 // A stated percentage is looked for in this many lines of a reply's text block, and this many units of it, no more
 export const PERCENT_LINES_MAX = 200
 export const PERCENT_UNITS_MAX = 16000
+// A task table is sent with at most this many body rows (a marker row counts as one) and this many UTF-16 units in all; a
+// Progress line over TASKS_PROGRESS_MAX units is left out, and it is looked for in the TASKS_PROGRESS_LINES lines above the header
+export const TASKS_ROWS_MAX = 40
+export const TASKS_UNITS_MAX = 4000
+export const TASKS_PROGRESS_MAX = 200
+export const TASKS_PROGRESS_LINES = 12
 // The kinds of origin of a row at the door `prompt` that start a prompt: the user's own Enter, Remote Control, a host's turn
 export const PROMPT_KINDS: readonly string[] = ['composer', 'bridge', 'sdk']
 
 export type Call = { loop: string; tool: string; detail: string; at: number; n: number }
 export type Step = { k: 'tool' | 'agent' | 'model'; tool?: string; detail?: string; agent?: string; more: number; at: number }
 export type PromptOut = { at: number; pct?: number; pct_at?: number }
+export type TasksOut = { text: string; at: number }
 export type Progress = {
   // tool_use id to the call: loop '' for the main thread, else the agent's id; STEP_CALLS_MAX at most, the oldest dropped
   calls: Map<string, Call>
@@ -1456,6 +1483,9 @@ export type Progress = {
   agents: Map<string, { type: string; at: number }>
   // the user's prompt: when it came (ms), and the percentage the session last stated in it with when (ms)
   prompt: { at: number; pct?: number; pctAt?: number } | null
+  // the session's latest task table (tasksOf) and when it was read (ms); kept at rest, whatever the prompt, until a later one
+  // replaces it, a clear or the end of the session, or no app asking
+  tasks: { text: string; at: number } | null
   // when the session last came to rest (ms), 0 while it is not known to be at rest
   restSince: number
   // when the main thread last had no call open (ms)
@@ -1474,6 +1504,7 @@ export const emptyProgress = (): Progress => ({
   calls: new Map(),
   agents: new Map(),
   prompt: null,
+  tasks: null,
   restSince: 0,
   mainFree: 0,
   composerSeen: false,
@@ -1615,6 +1646,52 @@ export const percentOf = (text: string): number | null => {
   return found
 }
 
+// The session's task table, read from the Markdown of a main-thread reply: a table whose header is "| # | Task | State | Time
+// left (...) |" (the parenthetical, and the case, free), its separator line, and the lines after it that start with "|". The LAST
+// such table in the text wins, and a table with no body row is none. The bold Progress line within the 12 lines above its
+// header is kept, with its ** marks as written (the reader of the text draws them off). The text is those lines joined by
+// "\n", each trimmed: at most 40 body rows (past that, rows 1-39 and a marker row "| … | <n> more rows | | |") and 4,000
+// UTF-16 units, whole rows dropped from the end (the marker then counts them). A "\r" is removed, a tab becomes a space, and
+// every character of the REFUSED class other than "\n" is removed, so that the app's check passes for honest input. A table
+// inside a code fence is read too. Null when the text holds no such table.
+const TASKS_HEADER = /^\|\s*#\s*\|\s*Task\s*\|\s*State\s*\|\s*Time left\b[^|]*\|$/i
+const TASKS_SEPARATOR = /^\|(\s*:?-{3,}:?\s*\|)+$/
+const TASKS_PROGRESS = /^\**\s*Progress:/i
+const tasksLine = (raw: string): string => {
+  let out = ''
+  for (const ch of raw.replace(/\r/g, '').replace(/\t/g, ' ')) if (ch !== '\n' && !REFUSED.test(ch)) out += ch
+  return out.trim()
+}
+export const tasksOf = (text: string): string | null => {
+  const lines = text.split('\n').map(l => l.replace(/\r/g, '').trim())
+  let found: { progress: string | null; header: string; separator: string; rows: string[] } | null = null
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!TASKS_HEADER.test(lines[i]!) || !TASKS_SEPARATOR.test(lines[i + 1]!)) continue
+    const rows: string[] = []
+    for (let j = i + 2; j < lines.length && lines[j]!.startsWith('|'); j++) rows.push(tasksLine(lines[j]!))
+    if (rows.length === 0) continue
+    let progress: string | null = null
+    for (let j = i - 1; j >= Math.max(0, i - TASKS_PROGRESS_LINES); j--) {
+      if (TASKS_PROGRESS.test(lines[j]!)) {
+        const l = tasksLine(lines[j]!)
+        progress = l.length <= TASKS_PROGRESS_MAX ? l : null
+        break
+      }
+    }
+    found = { progress, header: tasksLine(lines[i]!), separator: tasksLine(lines[i + 1]!), rows }
+  }
+  if (found === null) return null
+  const n = found.rows.length
+  const head = [...(found.progress !== null && found.progress !== '' ? [found.progress] : []), found.header, found.separator]
+  for (let k = n > TASKS_ROWS_MAX ? TASKS_ROWS_MAX - 1 : n; k >= 0; k--) {
+    const more = n - k
+    const body = k >= n ? found.rows : [...found.rows.slice(0, k), `| … | ${more} more ${more === 1 ? 'row' : 'rows'} | | |`]
+    const t = [...head, ...body].join('\n')
+    if (t.length <= TASKS_UNITS_MAX) return t
+  }
+  return null
+}
+
 // At rest: main's word is idle, no agent is busy or waiting (one busy for over two hours is not counted, as the message
 // leaves it out), and no background work is marked
 export const isAtRest = (snap: UsageFeedSnap, nowS: number): boolean =>
@@ -1748,6 +1825,7 @@ export const clearUnasked = (p: Progress): void => {
   p.calls.clear()
   p.agents.clear()
   p.known = false
+  p.tasks = null
   if (p.prompt !== null) {
     delete p.prompt.pct
     delete p.prompt.pctAt
@@ -1839,9 +1917,11 @@ export const noteRow = (p: Progress, e: Row, asked: boolean, nowMs: number): voi
         p.calls.delete(b.id)
         p.calls.set(b.id, { loop, tool: label.tool, detail: label.detail, at: nowMs, n: (p.serial += 1) })
         while (p.calls.size > STEP_CALLS_MAX) p.calls.delete(p.calls.keys().next().value as string)
-      } else if (b.type === 'text' && main && p.prompt !== null && typeof b.text === 'string') {
-        const pct = percentOf(b.text)
-        if (pct !== null) {
+      } else if (b.type === 'text' && main && typeof b.text === 'string') {
+        const t = tasksOf(b.text)
+        if (t !== null) p.tasks = { text: t, at: nowMs }
+        const pct = p.prompt !== null ? percentOf(b.text) : null
+        if (p.prompt !== null && pct !== null) {
           p.prompt.pct = pct
           p.prompt.pctAt = nowMs
         }

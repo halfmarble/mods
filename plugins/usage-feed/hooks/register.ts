@@ -57,6 +57,7 @@ import {
   applyBackground,
   applyHandoff,
   applyWord,
+  applyTasksPrompt,
   askIdOf,
   askKey,
   askOf,
@@ -135,8 +136,13 @@ import {
   versionAtLeast,
   type Ask,
   type ReadOutcome,
+  TASKS_OFF_NOTE,
+  TASKS_ON_NOTE,
+  TASKS_USAGE,
+  tasksArg,
   type Word,
 } from './model'
+import { WHERE_ARE_YOU_PROMPT } from './prompt'
 
 const SNAP = { plugin: 'usage-feed', key: 'snap' } as const
 
@@ -147,9 +153,10 @@ type Answering = { id: string; stopped: boolean; polled: Set<string>; kind: 'que
 // asks: it said {"asks":2} or more, so it takes full question text. answers: {"asks":3} or more, so it also serves answers.
 // permits: {"asks":4} or more, so it also takes a permit's text, folder and id and serves its answer
 // steps: it said {"steps":1} or more, so it wants state.step and state.prompt (independent of its asks level)
+// tasks: it said {"tasks":1} or more, so it takes state.tasks, the session's task table
 // hand: it said {"hand":1} or more, so it takes state.hid and may answer a wait with a handoff
 // cmds: it said {"cmds":1} or more, so it takes state.cid, state.cdone and state.cflags and may answer a wait with a command
-type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; hand?: boolean; cmds?: boolean }
+type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; tasks?: boolean; hand?: boolean; cmds?: boolean }
 
 const agentOf = (e: unknown): string | undefined => {
   const a = (e as { agent_id?: unknown }).agent_id
@@ -262,9 +269,10 @@ type Ctx = {
   // permits: the apps whose latest 200 reply said {"asks":4} or more: they also take a permit's text, folder and id
   // steps: the apps whose latest 200 reply said {"steps":1} or more: only they get state.step and state.prompt, and while the set
   // is empty the mod keeps nothing of a row's message (the rest of Progress is emptied by clearUnasked)
+  // tasks: the apps whose latest 200 reply said {"tasks":1} or more: only they get state.tasks
   // hands: the apps whose latest 200 reply said {"hand":1} or more: only they get state.hid
   // cmds: the apps whose latest 200 reply said {"cmds":1} or more: only they get state.cid, state.cdone and state.cflags
-  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; hands: Set<string>; cmds: Set<string>; failedAt: Map<string, number> }
+  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; tasks: Set<string>; hands: Set<string>; cmds: Set<string>; failedAt: Map<string, number> }
   // The update devTopBars asks for: one run at a time, each token once, the outcome kept for every later message
   update: { busy: boolean; done: Set<string>; result: UpdateResult | null }
   // A click on this session's row in devTopBars' panel: its tty (a promise, started on the first send that needs it; null
@@ -305,6 +313,8 @@ type Ctx = {
   // The engine's clock less this process's: the session.append hook calls no `$`, so it tells the time by Date.now() plus this,
   // which the hooks and sends that read $.clock.now() set (the two agree to the millisecond outside a test)
   skewMs: number
+  // Whether this session's /usage-feed-tasks command was registered (a name the engine refuses is left to what owns it)
+  tasksCmd: boolean
   // The snapshot as this copy last read or wrote it: what every update and every send starts from. $.state is read once,
   // by a copy that holds none yet (a reload of the mod keeps $.state and loses this), and written with every change. The
   // host's rule for $.state: every get of one dispatch reads one moment, whatever is written meanwhile. So a hook that
@@ -321,7 +331,8 @@ const learnClock = (ctx: Ctx, nowMs: number): number => {
   ctx.skewMs = nowMs - Date.now()
   return nowMs
 }
-// Whether any app's reply asks for the step
+// Whether any app's reply asks for the step. The task table rides on it: reply rows, and so tables, are read only while this
+// holds, so an app that says "tasks":1 must also say "steps":1 (the Mac says both under one condition)
 const asked = (ctx: Ctx): boolean => ctx.wire.steps.size > 0
 
 // The wait for the main thread's question ends: answered at the terminal, ended, or replaced
@@ -396,6 +407,7 @@ const post = async ($: EngineInterface, home: string, bundleId: string, text: st
             answers: reply?.answers === true,
             permits: reply?.permits === true,
             ...(reply?.steps === true ? { steps: true } : {}),
+            ...(reply?.tasks === true ? { tasks: true } : {}),
             ...(reply?.hand === true ? { hand: true } : {}),
             ...(reply?.cmds === true ? { cmds: true } : {}),
             ...(reply?.update != null ? { update: reply.update } : {}),
@@ -800,30 +812,32 @@ const wireKindOf = (ctx: Ctx, id: string): WireKind => {
 }
 
 // Each app gets the text for its own wire: textFor is called at most once per wire and per answer of whether the app asks for
-// the step, of whether it takes the handoff's id and of whether it takes commands, so at most thirty-two texts are built.
+// the step, of whether it takes the task table, of whether it takes the handoff's id and of whether it takes commands, so at
+// most sixty-four texts are built.
 // kinds: each candidate's wire, when the caller has read them already (sendUpdate, which notes what it sent in full)
 const sendAll = async (
   $: EngineInterface,
   ctx: Ctx,
-  textFor: (kind: WireKind, steps: boolean, hand: boolean, cmds: boolean) => string,
+  textFor: (kind: WireKind, steps: boolean, hand: boolean, cmds: boolean, tasks: boolean) => string,
   kinds: WireKind[] = ctx.candidates.map(id => wireKindOf(ctx, id)),
   steps: boolean[] = ctx.candidates.map(id => ctx.wire.steps.has(id)),
   hands: boolean[] = ctx.candidates.map(id => ctx.wire.hands.has(id)),
   cmds: boolean[] = ctx.candidates.map(id => ctx.wire.cmds.has(id)),
+  tasks: boolean[] = ctx.candidates.map(id => ctx.wire.tasks.has(id)),
 ): Promise<Result[]> => {
   const home = await $.env.get('HOME')
   if (typeof home !== 'string' || home === '') return []
   const texts = new Map<string, string>()
-  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean, withCmds: boolean): string => {
-    const key = `${kind}:${withSteps}:${withHand}:${withCmds}`
+  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean): string => {
+    const key = `${kind}:${withSteps}:${withHand}:${withCmds}:${withTasks}`
     let t = texts.get(key)
     if (t === undefined) {
-      t = textFor(kind, withSteps, withHand, withCmds)
+      t = textFor(kind, withSteps, withHand, withCmds, withTasks)
       texts.set(key, t)
     }
     return t
   }
-  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true, cmds[i] === true))))
+  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true, cmds[i] === true, tasks[i] === true))))
 }
 
 // What each app's reply to a send says about its wire: full only after a 200 that said {"asks":2} or more, answers only
@@ -846,6 +860,9 @@ const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: numb
     // The step is asked for by its own word, whatever the asks level: this reply says it or the app is taken off the set
     if (r.status === 200 && r.steps === true) ctx.wire.steps.add(id)
     else ctx.wire.steps.delete(id)
+    // The task table is sent only to an app whose reply says it takes it
+    if (r.status === 200 && r.tasks === true) ctx.wire.tasks.add(id)
+    else ctx.wire.tasks.delete(id)
     // The handoff's id is sent only to an app whose reply says it takes it
     if (r.status === 200 && r.hand === true) ctx.wire.hands.add(id)
     else ctx.wire.hands.delete(id)
@@ -1052,8 +1069,9 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   // Each body is built once per answer of whether the app asks for the step, takes the handoff's id and takes commands
   const tabs = ctx.reader.asked ? ctx.reader.tabs : null
   const built = new Map<string, Update>()
-  const buildFor = (withSteps: boolean, withHand: boolean, withCmds: boolean): Update => {
-    const key = `${withSteps}:${withHand}:${withCmds}`
+  const tasksOut = ctx.pp.tasks === null ? null : { text: ctx.pp.tasks.text, at: Math.floor(ctx.pp.tasks.at / 1000) }
+  const buildFor = (withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean): Update => {
+    const key = `${withSteps}:${withHand}:${withCmds}:${withTasks}`
     let u = built.get(key)
     if (u === undefined) {
       u = buildUpdate(snap, interactive, record, nowS, READS_TABS, tabs, ctx.update.result, {
@@ -1063,6 +1081,7 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
         ...(withSteps ? { step: progress.step, prompt: progress.prompt } : {}),
         ...(withHand && hid !== null ? { hid } : {}),
         ...(withCmds ? { cid, cdone, cflags } : {}),
+        ...(withTasks && tasksOut !== null && tasksOut.at > 0 ? { tasks: tasksOut } : {}),
       })
       built.set(key, u)
     }
@@ -1075,8 +1094,8 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const results = await sendAll(
     $,
     ctx,
-    (kind, withSteps, withHand, withCmds) => {
-      const t = updateText(buildFor(withSteps, withHand, withCmds), kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
+    (kind, withSteps, withHand, withCmds, withTasks) => {
+      const t = updateText(buildFor(withSteps, withHand, withCmds, withTasks), kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
       dropped = dropped || t.droppedTabs
       return t.text
     },
@@ -1173,7 +1192,7 @@ export const register: Register = (on, options) => {
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
     focus: { engine: 'unknown', start: null, begun: false, apple: false },
-    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), hands: new Set(), cmds: new Set(), failedAt: new Map() },
+    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), tasks: new Set(), hands: new Set(), cmds: new Set(), failedAt: new Map() },
     monitorIds: new Set(),
     asks: new Map(),
     run: null,
@@ -1183,6 +1202,7 @@ export const register: Register = (on, options) => {
     hand: emptyHand(),
     cmd: emptyCmd(),
     skewMs: 0,
+    tasksCmd: false,
     snap: null,
   }
 
@@ -1190,6 +1210,13 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       ctx.closed = false
+      // The command that turns the task-table prompt on and off; a name the engine refuses leaves it unregistered
+      try {
+        await $.command.register({ name: 'usage-feed-tasks', description: 'Show this session\'s task table on your iPhone: on or off', argumentHint: 'on | off' })
+        ctx.tasksCmd = true
+      } catch {
+        ctx.tasksCmd = false
+      }
       await update($, ctx, snap => (snap.interactive === e.isInteractive ? null : { ...snap, interactive: e.isInteractive }))
       ensureTimer($, ctx)
       kick($, ctx)
@@ -1496,6 +1523,36 @@ export const register: Register = (on, options) => {
     })
   } catch {
     // the engine does not know the event: the mark is then set only by the mod's own run
+  }
+  // /usage-feed-tasks on | off: the per-session flag, kept in the snapshot, and one line for the model that says what changed.
+  // Answered here only when this mod registered the command; else the event passes on to whatever owns the name.
+  try {
+    on('command.run', { command: 'usage-feed-tasks' }, async ($, e, next) => {
+      if (!ctx.tasksCmd) return next(e)
+      const arg = tasksArg((e as { args?: unknown }).args)
+      if (arg === null) return { text: TASKS_USAGE }
+      await update($, ctx, snap => applyTasksPrompt(snap, arg === 'on'))
+      const note = arg === 'on' ? TASKS_ON_NOTE : TASKS_OFF_NOTE
+      return { text: note, context: [note] }
+    })
+  } catch {
+    // the engine does not know the event: the command is then not offered
+  }
+  // While the flag is on, the prompt asks for the task table: one section of the session's system prompt. An observer of
+  // everything else.
+  try {
+    on('prompt.compose', async ($, e, next) => {
+      const composed = await next(e)
+      try {
+        const snap = ctx.snap ?? (await $.state.get(SNAP)).value ?? null
+        if (snap?.tasksPrompt !== true) return composed
+        return { ...composed, sections: [...composed.sections, { id: 'usage-feed:tasks', text: WHERE_ARE_YOU_PROMPT, scope: 'session' as const }] }
+      } catch {
+        return composed
+      }
+    })
+  } catch {
+    // the engine does not know the event: the prompt is then never added
   }
   // The rows the session appends, at the four doors the step and the prompt read: an observer. It notes in a try of its own, calls no
   // `$` and awaits nothing, and returns next(e) as it is. While no app asks it reads nothing of the row's message. It is

@@ -111,11 +111,11 @@ For each session, about every 10 seconds and at each change:
   Updates, below);
 - the mod's version, the message format's version, a sequence number and the time the message was made.
 
-It sends no prompt text, no transcript and no file contents. While the app asks for it (its switch "Send sessions to your iPhone" is on), it also sends, for the call a session runs now, the tool's name and one checked word: a command's program name, a file's name without its folder, an agent's type, a skill's name or a tool server's name. Of that call it never sends a command's text, a file's path or contents, a search pattern, an address or a prompt. When a session waits for you, it sends the question and
+It sends no prompt text, no transcript and no file contents; the one piece of a reply's text it sends is the session's task table (below). While the app asks for it (its switch "Send sessions to your iPhone" is on), it also sends, for the call a session runs now, the tool's name and one checked word: a command's program name, a file's name without its folder, an agent's type, a skill's name or a tool server's name. Of that call it never sends a command's text, a file's path or contents, a search pattern, an address or a prompt. When a session waits for you, it sends the question and
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -502,8 +502,32 @@ answers are `{"allow":true}` and `{"allow":false}`.
   answer to a tool request.
 
 
+## The task table
+
+- **The key**: an app whose reply to an update says `"tasks":1` (after `"steps":1`) is sent `state.tasks`, last in
+  `state`: `{"text": "<Markdown>", "at": <epoch seconds>}`, in every update while the session has one. `text` is the bold
+  Progress line (its `**` marks kept) if one stands within 12 lines above the table, the header, the separator and the
+  rows, joined by `\n`: at most 40 body rows (past that, rows 1-39 and a row `| … | <n> more rows | | |`) and 4,000
+  UTF-16 units, whole rows dropped from the end. A `\r` is removed, a tab becomes a space, and every other control or
+  invisible character but the newline is removed. `at` is when the table was read. It is kept after the session comes
+  to rest, replaced by a later table, and forgotten by a clear or the session's end. A table in a subagent's reply is not
+  read. When a body is over its limit, `tasks` is the first thing left out.
+- **`/usage-feed-tasks on | off`**: `on` adds a block of about 1,300 tokens to this session's system prompt, that asks
+  Claude to number its tasks and to report with the table when it finishes a task, when it stops to wait, and when it is
+  asked where it is; `off` removes it. Each change makes Claude Code
+  read the prompt once again (a cache miss on the next request), and while it is on the block is added to every request.
+  The setting is per session and is off in a new one. Reading the table does not depend on the command: a session that
+  prints such a table without it is read too. If Claude Code refuses the command's name, the command is not offered and
+  nothing is added to the prompt.
+
 ## Changes
 
+- **1.18.0**: the session's task table can go to your iPhone, and a command asks Claude Code to keep one. The mod reads a
+  Markdown table headed `| # | Task | State | Time left (...) |` from the session's own reply (the last one in a reply wins,
+  with the bold "Progress" line above it, if there is one), keeps the latest, and sends it as `state.tasks` to an app
+  whose reply said `"tasks":1` (see "The task table" below). `/usage-feed-tasks on` adds a block of text to the
+  session's prompt that asks for such a table when a task finishes, when the session stops to wait, and when you ask where
+  it is; `/usage-feed-tasks off` takes it out.
 - **1.17.0**: the percentage a session states is also read from a line that starts with the word "Progress" and holds a
   count, as "Progress: 3/8 tasks (38%)": the first whole percentage after the word marked "overall" or "of the
   request", else the first one, which can be a part's ("task 5 is about 40% done"). A line that starts with the
