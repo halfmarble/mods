@@ -115,7 +115,7 @@ It sends no prompt text, no transcript and no file contents; the one piece of a 
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -129,7 +129,8 @@ to your iPhone" is on), each update also carries, inside `state`, after the keys
   the agent or the thinking began. The main thread's call comes first; while only agents work, the call of an agent that
   has one open longest; a session that waits at a question or a permission has none.
 - `prompt`: the second your prompt came (`at`) and, when the session stated in a reply, or in a main-session Bash call
-  that is only `echo` of the line (since 1.19.0), a line that starts with a whole
+  that is only `echo` of the line (since 1.19.0) or only `echo` of a task table with its Progress line over several
+  lines (since 1.20.0; "The task table"), a line that starts with a whole
   percentage and holds a count ("40% - 2/5"), or one that starts with the word "Progress" and holds a count
   ("Progress: 3/8 tasks (38%)"), whose first whole percentage marked "overall" or "of the request" is taken, else its
   first, 0 to 100, that number (`pct`) and the second it was stated (`pct_at`). A prompt is
@@ -513,18 +514,61 @@ answers are `{"allow":true}` and `{"allow":false}`.
   invisible character but the newline is removed. `at` is when the table was read. It is kept after the session comes
   to rest, replaced by a later table, and forgotten by a clear or the session's end. A table in a subagent's reply is not
   read. When a body is over its limit, `tasks` is the first thing left out.
-- **`/usage-feed-tasks on | off`**: `on` adds a block of about 4,100 characters (roughly 1,000 to 1,500 tokens, an estimate, not measured) to
-  this session's system prompt, that asks Claude to number its tasks and to report with the table when it finishes a
-  task, when it stops to wait, and when it is asked where it is, and, while a turn goes on, to state its progress at each
-  10% step as a Bash call `echo 'Progress: <done>/<total> tasks (<percent>%)'` (see 1.19.0 under "Changes"); `off`
-  removes it. Each change makes Claude Code
-  read the prompt once again (a cache miss on the next request), and while it is on the block is added to every request.
+- **The table as a call** (since 1.20.0): a main-session Bash call whose whole command is `echo '<text>'` or
+  `echo "<text>"`, the text over any number of lines, is read as a reply's text is: the table found in it is kept and
+  sent as above, and while a prompt is running the Progress line above that table also sets `state.prompt.pct`. Only
+  spaces, tabs, carriage returns and newlines may stand before `echo` or after the closing quote; the text holds no quote of either kind,
+  no `$`, backtick or backslash, and the command is at most 8,000 characters. Any other command, a call with no table in
+  it, and a subagent's call are not read for it. The later of a call's table and a reply's table wins.
+- **`/usage-feed-tasks on | off`**: `on` gives Claude a block of about 5,250 characters (roughly 1,300 to 1,900 tokens,
+  an estimate, not measured); the block asks Claude to number its tasks and to report with the table when it finishes a
+  task, when it stops to wait, and when it is asked where it is; while a turn goes on, to state its progress at each
+  10% step as a Bash call `echo 'Progress: <done>/<total> tasks (<percent>%)'` (see 1.19.0 under "Changes"); and to send
+  the table itself as such a call over several lines when a new task begins, at each task boundary, and as its last call
+  before the reply that ends its turn (see 1.20.0). While the setting is on, the mod adds the block to the system
+  prompt. Claude Code keeps a conversation's system prompt as it was first sent, and sends a changed one only after a
+  compaction or in a new conversation, such as after `/clear` (Claude Code's mod documentation). So `on` reads the
+  conversation's messages, as Claude Code lists them to the mod: once the conversation has made a request (it holds a
+  reply of Claude's, a prompt, or the summary a compaction left), `on` also sends the block with the command's answer,
+  so that Claude has it at once; that copy stays in the conversation, part of every later request until the
+  conversation is compacted, and from then on the system prompt carries the block. This holds after
+  `claude --continue` (tried), and by the same reading of the conversation after `claude --resume`, `/resume`, a
+  branch or a reload of the mod (not tried); after a rewind to before the first prompt, `on` sends only its note, as in
+  a new conversation, and the block then goes out only if Claude Code sends the system prompt anew there (not tried). In a new
+  conversation before its first prompt, or after `/clear` and before the next prompt, `on` sends only its one-line
+  note, and the block goes out in the system prompt with the next request. The block can be sent twice: each repeat
+  `on` after the conversation's first request sends one more copy; an `on` after a compaction, a resume, a branch or a rewind may add a copy beside the one in
+  the system prompt until the next compaction; and so may an `on` after a prompt that was stopped before Claude
+  answered, or one where Claude Code does not let the mod read the conversation. `off` tells Claude to follow none of the block's
+  instructions and to send no table or progress calls for it, and takes the block out of the system prompt from the next
+  compaction or `/clear`; it cannot take back a copy already sent in the conversation.
   The setting is per session and is off in a new one. Reading the table does not depend on the command: a session that
   prints such a table without it is read too. If Claude Code refuses the command's name, the command is not offered and
   nothing is added to the prompt.
 
 ## Changes
 
+- **1.20.0**: a session can send its task table on purpose with a Bash call. A reply in the middle of a turn can reach
+  Claude Code's record as a short summary that drops the table, so the table was not kept. The mod now also reads a
+  main-session Bash call whose whole command is `echo '<text>'` or `echo "<text>"` over several lines (no quote, `$`,
+  backtick or backslash in the text, at most 8,000 characters in all), keeps the task table found in it as it does a
+  reply's, and takes the percentage from that table's Progress line while a prompt is running. Nothing else of the command
+  is kept. It also changes how the block that `/usage-feed-tasks on` adds reaches Claude. Claude Code keeps a
+  conversation's system prompt as it was first sent, so the block, added only to the system prompt, reached Claude only
+  when `on` was typed before the conversation's first prompt; typed later, it did not (measured on 1.20.0's first build,
+  whose delivery was 1.19.0's: in two task turns after `on` Claude sent no table call and said it held no such block).
+  `on` now also sends the block with its answer whenever the conversation has made a request, which it reads from the
+  conversation's own messages (so after a resume or a reload of the mod too), and the system prompt carries it from the
+  next compaction; in a new conversation before its first prompt, or after `/clear`, `on` sends only its note, and the
+  block goes out in the system prompt (see `/usage-feed-tasks on | off` under "The task table"). In a second run, a new conversation with
+  the block sent with `on`'s answer, Claude then sent the table call five times in one task. `off` now also tells Claude to send no table or progress calls. The block now
+  also asks for that call when a new task begins, at each task
+  boundary, and as the last call before the reply that ends the turn, placed ahead of a check whose result will be
+  reported; the reply that ends the turn still holds the table. Its cost: the block grows from about 4,100 to about 5,250
+  characters, each table call costs about twice its length in tokens (once written, once read back as the call's
+  output), there are about three such calls per task, and a call sent in a message of its own when a turn stops costs one
+  more model request (all estimates, not measured). A table sent ahead of a final check cannot show that check's result.
+  Whether a permission mode other than auto asks before each multi-line echo is not measured.
 - **1.19.0**: a session can state its percentage on purpose with a Bash call. A session's reply in the middle of a turn
   can reach Claude Code's record as a short summary that drops its numbers, so the line was never read. The mod now also
   reads a main-session Bash call whose whole command is `echo 'Progress: 3/5 steps (60%)'` (single or double quotes, with

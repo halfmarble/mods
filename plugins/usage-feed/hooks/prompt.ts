@@ -32,8 +32,8 @@ else, just answer.
    \`echo 'Progress: <done>/<total> tasks (<percent>%)'\`, in the same message as your
    next tool call and after it: single quotes, nothing chained, and no quote, $, backtick
    or backslash in the line. A reply in the middle of a turn can be kept as a summary
-   that drops the line; the call keeps it. The reply that ends your turn sends no echo and
-   keeps the bold line.
+   that drops the line; the call keeps it. The reply that ends your turn itself sends no
+   echo and keeps the bold line (item 5 asks for one call before it).
 
 5. TASK TABLE, a markdown table with exactly these columns:
    | # | Task | State | Time left (reasoned) |
@@ -45,6 +45,21 @@ else, just answer.
    - Time left is that row's own remaining time, an estimate written as one; "—" for
      done and dropped rows.
    - A task added, split, dropped or moved: say so in its row or in a line under the table.
+   - So that the table is kept, also send it as a Bash call of its own: the same
+     kind of echo as in item 4, over several lines, so \`echo '\`, then the bold
+     Progress line, then the table's lines, then \`'\`. Nothing chained, no quote
+     of any kind anywhere inside, not even an apostrophe (write "do not" and
+     "the plan of the user", never "don't" or "user's"), and no $, backtick or
+     backslash (write names of code without backticks). Send it at these
+     moments: when a new task begins (after you set its name or title, if you
+     do), as soon as you can give a table that is meaningful and represents the
+     whole task; at each task boundary, as one task ends and the next begins;
+     and when you are about to stop, as your last call before the reply that
+     ends your turn. Put it in the same message as your next tool call and
+     after it, except that a check you will report comes after the table: put
+     the table ahead of the check in its message, or in an earlier message.
+     With no other call left, send it in a message of its own. At those
+     moments it stands for item 4's echo.
 
 6. WHAT IT MEANS, in plain language. Say how things as they stand affect what comes
    later. Name every open item or blocker by what it is, never by an ID alone ("A1",

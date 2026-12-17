@@ -58,6 +58,7 @@ import {
   applyHandoff,
   applyWord,
   applyTasksPrompt,
+  madeRequest,
   askIdOf,
   askKey,
   askOf,
@@ -1526,20 +1527,25 @@ export const register: Register = (on, options) => {
   }
   // /usage-feed-tasks on | off: the per-session flag, kept in the snapshot, and one line for the model that says what changed.
   // Answered here only when this mod registered the command; else the event passes on to whatever owns the name.
+  // Once the main conversation has made a request (madeRequest, read from its rows), `on` also carries the block itself in
+  // its context: a conversation sends its recorded system prompt byte for byte (a resumed one keeps its recorded sections),
+  // so the section prompt.compose adds is sent then only from a compaction or a clear. Before the first request the section
+  // reaches the model with that request, so `on` sends its note alone. Rows that cannot be read count as a request.
   try {
     on('command.run', { command: 'usage-feed-tasks' }, async ($, e, next) => {
       if (!ctx.tasksCmd) return next(e)
       const arg = tasksArg((e as { args?: unknown }).args)
       if (arg === null) return { text: TASKS_USAGE }
       await update($, ctx, snap => applyTasksPrompt(snap, arg === 'on'))
-      const note = arg === 'on' ? TASKS_ON_NOTE : TASKS_OFF_NOTE
-      return { text: note, context: [note] }
+      if (arg === 'off') return { text: TASKS_OFF_NOTE, context: [TASKS_OFF_NOTE] }
+      const rows = await $.session.messages().catch(() => ({ deny: 'unread' }))
+      return { text: TASKS_ON_NOTE, context: madeRequest(rows) ? [TASKS_ON_NOTE, WHERE_ARE_YOU_PROMPT] : [TASKS_ON_NOTE] }
     })
   } catch {
     // the engine does not know the event: the command is then not offered
   }
-  // While the flag is on, the prompt asks for the task table: one section of the session's system prompt. An observer of
-  // everything else.
+  // While the flag is on, the prompt asks for the task table: one section of the session's system prompt, composed every
+  // time, so that a compaction, even one in the middle of a turn, records it. An observer of everything else.
   try {
     on('prompt.compose', async ($, e, next) => {
       const composed = await next(e)

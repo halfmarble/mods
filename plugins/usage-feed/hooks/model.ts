@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.19.0'
+export const MOD_VERSION = '1.20.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -879,7 +879,18 @@ export const tasksArg = (args: unknown): 'on' | 'off' | null => {
 }
 export const TASKS_USAGE = 'usage-feed: /usage-feed-tasks on | off  (adds to, or removes from, this session\'s prompt the request to report its tasks as a table for your iPhone)'
 export const TASKS_ON_NOTE = 'The task table is on: from now on, report with the task table when you finish a task, when you stop to wait, and when you are asked where you are.'
-export const TASKS_OFF_NOTE = 'The task table prompt is off.'
+export const TASKS_OFF_NOTE = 'The task table prompt is off: from now on, follow none of its instructions, and send no task table or progress calls for it.'
+
+// A row a local command wrote: a slash command run in the terminal (its name, its output, the caveat before it) or a `!`
+// shell line. Such a row is no request of the conversation's. Markup this list misses makes a row count as a request.
+const LOCAL_COMMAND_ROW = /^\s*<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|bash-input|bash-stdout|bash-stderr)>/
+// Whether the main conversation, as `$.session.messages()` lists it, has made a request: a reply in it, or a row that is
+// no local command's (a prompt, or the summary a compaction leaves, which is all a resume of a compacted conversation
+// reads of what came before). The rows follow the conversation, so a resume, a process start and a fresh load of the mod
+// read the same answer. A read that is refused counts as a request, and so does a prompt whose turn stopped before its
+// first request: each then sends the block one more time, never not at all.
+export const madeRequest = (rows: readonly { role: string; text: string }[] | { deny: string }): boolean =>
+  !Array.isArray(rows) || rows.some(r => r.role === 'assistant' || !LOCAL_COMMAND_ROW.test(r.text))
 
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false })
 
@@ -1660,6 +1671,20 @@ export const progressCallOf = (toolName: unknown, input: unknown): string | null
   return m === null ? null : (m[1] ?? m[2] ?? null)
 }
 
+// A task table sent on purpose as a call (1.20.0): the text of a Bash call whose whole command is `echo '<text>'` or
+// `echo "<text>"`, the text over any number of lines, with no quote of either kind, `$`, backtick or backslash in it, only
+// spaces, tabs, CRs and newlines before `echo` and after the closing quote, and at most TASKS_CALL_MAX units in the command;
+// else null (another tool, an unquoted, chained, piped, prefixed or flagged echo, two quoted words, a longer command). The
+// shell prints such a text as it stands, so nothing is unescaped. The caller reads the text with tasksOf, and keeps only the
+// table it gives back, as for a reply's table. No m flag: ^ and $ match only at the ends of the whole command.
+export const TASKS_CALL_MAX = 8000
+const TASKS_CALL = /^[ \t\r\n]*echo[ \t]+(?:'([^'"`$\\]*)'|"([^'"`$\\]*)")[ \t\r\n]*$/
+export const tasksCallOf = (toolName: unknown, input: unknown): string | null => {
+  if (toolName !== 'Bash' || !isObj(input) || typeof input.command !== 'string' || input.command.length > TASKS_CALL_MAX) return null
+  const m = TASKS_CALL.exec(input.command)
+  return m === null ? null : (m[1] ?? m[2] ?? null)
+}
+
 // The session's task table, read from the Markdown of a main-thread reply: a table whose header is "| # | Task | State | Time
 // left (...) |" (the parenthetical, and the case, free), its separator line, and the lines after it that start with "|". The LAST
 // such table in the text wins, and a table with no body row is none. The bold Progress line within the 12 lines above its
@@ -1937,6 +1962,18 @@ export const noteRow = (p: Progress, e: Row, asked: boolean, nowMs: number): voi
         if (p.prompt !== null && pct !== null) {
           p.prompt.pct = pct
           p.prompt.pctAt = nowMs
+        }
+        // Else a main Bash call of the shape tasksCallOf reads, whose text holds a task table, sets the table as a reply's
+        // does, and, while a prompt is kept, the percentage from the lines it holds; a text with no table sets neither
+        const text = main && line === null ? tasksCallOf(b.name, b.input) : null
+        const table = text === null ? null : tasksOf(text)
+        if (text !== null && table !== null) {
+          p.tasks = { text: table, at: nowMs }
+          const tpct = p.prompt !== null ? percentOf(text) : null
+          if (p.prompt !== null && tpct !== null) {
+            p.prompt.pct = tpct
+            p.prompt.pctAt = nowMs
+          }
         }
       } else if (b.type === 'text' && main && typeof b.text === 'string') {
         const t = tasksOf(b.text)

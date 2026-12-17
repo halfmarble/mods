@@ -120,12 +120,15 @@ import {
   percentOf,
   progressCallOf,
   PROGRESS_CALL_MAX,
+  tasksCallOf,
+  TASKS_CALL_MAX,
   tasksOf,
   TASKS_OFF_NOTE,
   TASKS_ON_NOTE,
   TASKS_USAGE,
   tasksArg,
   applyTasksPrompt,
+  madeRequest,
   progressOf,
   removeLoop,
   stepLabel,
@@ -386,7 +389,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.19.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.20.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -402,7 +405,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.19.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.20.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1126,7 +1129,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.19.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.20.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2202,7 +2205,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.19.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.20.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2243,7 +2246,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.19.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.20.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -4432,6 +4435,65 @@ test('progressCallOf: anything else gives null: another tool, an unquoted, chain
   expect(progressCallOf('Bash', { command: `echo '${'p'.repeat(PROGRESS_CALL_MAX - 7)}'` })).toBe('p'.repeat(PROGRESS_CALL_MAX - 7))
 })
 
+// ---------------------------------------------------------------- pure: tasksCallOf
+
+const CALL_TABLE = "**Progress: 2/5 tasks (40%).**\n| # | Task | State | Time left (reasoned) |\n|---|---|---|---|\n| 1 | Read the code | done | — |\n| 2 | Write the reader | in progress ← I am here | 10 min |\n| 3-5 | Tests, docs, merge | next | 30 min |"
+
+test('tasksCallOf: a Bash call whose whole command is echo with a single- or double-quoted text over several lines gives the text, with spaces, tabs, CRs and newlines around it', () => {
+  expect(tasksCallOf('Bash', { command: `echo '${CALL_TABLE}'` })).toBe(CALL_TABLE)
+  expect(tasksCallOf('Bash', { command: `echo "${CALL_TABLE}"` })).toBe(CALL_TABLE)
+  expect(tasksCallOf('Bash', { command: ` \t\r\n echo \t '${CALL_TABLE}' \t\r\n `, description: 'x' })).toBe(CALL_TABLE)
+  expect(tasksCallOf('Bash', { command: `\n\necho\t"${CALL_TABLE}"\n` })).toBe(CALL_TABLE)
+  expect(tasksCallOf('Bash', { command: "echo 'one line'" })).toBe('one line')
+  expect(tasksOf(tasksCallOf('Bash', { command: `echo '${CALL_TABLE}'` })!)).toBe(CALL_TABLE)
+})
+
+test('tasksCallOf: anything else gives null: another tool, input or command of another type, an unquoted, chained, piped, prefixed or flagged echo, a quote, $, backtick or backslash inside, two quoted words, a longer command, a command chained across a newline', () => {
+  const no = (command: unknown, tool: unknown = 'Bash') => expect(tasksCallOf(tool, { command })).toBe(null)
+  const q = `'${CALL_TABLE}'`
+  no(`echo ${q}`, 'Read')
+  no(`echo ${q}`, null)
+  expect(tasksCallOf('Bash', null)).toBe(null)
+  expect(tasksCallOf('Bash', `echo ${q}`)).toBe(null)
+  expect(tasksCallOf('Bash', [`echo ${q}`])).toBe(null)
+  no(7)
+  no(null)
+  no(`echo ${CALL_TABLE}`)
+  no(`ls; echo ${q}`)
+  no(`echo ${q} | cat`)
+  no(`echo ${q} && ls`)
+  no(`echo ${q} > f`)
+  no(`x=1 echo ${q}`)
+  no(`echo -e ${q}`)
+  no(`printf ${q}`)
+  no(`echo '${CALL_TABLE.replace('Read the code', "Read the user's code")}'`)
+  no(`echo "${CALL_TABLE.replace('Read the code', "Read the user's code")}"`)
+  no(`echo '${CALL_TABLE.replace('Read the code', 'Read "the" code')}'`)
+  no(`echo '${CALL_TABLE.replace('Read the code', 'Read $HOME')}'`)
+  no(`echo "${CALL_TABLE.replace('Read the code', 'Read `tasksOf`')}"`)
+  no(`echo '${CALL_TABLE.replace('Read the code', 'Read a\\b')}'`)
+  // each refused character in the other quote form too
+  no(`echo "${CALL_TABLE.replace('Read the code', 'Read $HOME')}"`)
+  no(`echo '${CALL_TABLE.replace('Read the code', 'Read `tasksOf`')}'`)
+  no(`echo "${CALL_TABLE.replace('Read the code', 'Read a\\b')}"`)
+  no(`echo "${CALL_TABLE.replace('Read the code', 'Read "the" code')}"`)
+  no(`echo "${CALL_TABLE}" "more"`)
+  no(`echo ${q} 'more'`)
+  no(`echo ${q}${q}`)
+  no(`ls\necho ${q}`)
+  no(`echo ${q}\nls`)
+  no(`echo\n${q}`)
+  no(`echo\u00a0${q}`)
+  // the limit: a command of TASKS_CALL_MAX units that holds a table is read, one unit more is not
+  const at = `echo ${q}`
+  const full = at + ' '.repeat(TASKS_CALL_MAX - at.length)
+  expect(full.length).toBe(TASKS_CALL_MAX)
+  expect(tasksCallOf('Bash', { command: full })).toBe(CALL_TABLE)
+  expect(tasksOf(tasksCallOf('Bash', { command: full })!)).toBe(CALL_TABLE)
+  no(`${full} `)
+  expect(TASKS_CALL_MAX).toBe(8000)
+})
+
 // ---------------------------------------------------------------- pure: stepOf
 
 type Calls = Map<string, Call>
@@ -5028,7 +5090,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.19.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.20.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5143,7 +5205,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.19.0')
+  expect(b.mod).toBe('1.20.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -7393,7 +7455,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.19.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.20.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7701,7 +7763,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.19.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.20.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7816,7 +7878,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.19.0')
+  expect(cmdPost(w).mod).toBe('1.20.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7833,7 +7895,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.19.0')
+  expect(b.mod).toBe('1.20.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -8709,10 +8771,82 @@ test('hook: no app asks, no table is read from a reply, and one kept is dropped 
   expect(p.tasks).toBe(null)
 })
 
+// The task table as a Bash call (1.20.0): noteRow reads it as it reads a reply's table
+let callN = 0
+const tableCall = (command: string, agentId?: string): any => ({
+  door: 'response',
+  message: { content: [{ type: 'tool_use', id: `tc${(callN += 1)}`, name: 'Bash', input: { command } }] },
+  origin: { kind: 'model' },
+  ...(agentId !== undefined ? { agentId } : {}),
+})
+const replyRow = (text: string): any => ({ door: 'response', message: { content: [{ type: 'text', text }] }, origin: { kind: 'model' } })
+
+test('noteRow: a main table call sets the table, with and without a kept prompt; with one it sets the percentage too', () => {
+  const p = emptyProgress()
+  noteRow(p, tableCall(`echo '${CALL_TABLE}'`), true, 5000)
+  expect(p.tasks).toEqual({ text: CALL_TABLE, at: 5000 })
+  expect(p.prompt).toBe(null)
+  const k = emptyProgress()
+  k.prompt = { at: 1000 }
+  noteRow(k, tableCall(`echo "${CALL_TABLE}"`), true, 6000)
+  expect(k.tasks).toEqual({ text: CALL_TABLE, at: 6000 })
+  expect(k.prompt).toEqual({ at: 1000, pct: 40, pctAt: 6000 })
+  // what is kept is the table tasksOf gives back, not the whole echo text
+  const text = `intro\n${'x\n'.repeat(13)}${CALL_TABLE}\nnot a row`
+  expect(tasksCallOf('Bash', { command: `echo '${text}'` })).toBe(text)
+  expect(tasksOf(text)).toBe(CALL_TABLE)
+  const w = emptyProgress()
+  noteRow(w, tableCall(`echo '${text}'`), true, 9000)
+  expect(w.tasks).toEqual({ text: CALL_TABLE, at: 9000 })
+})
+
+test('noteRow: a subagent\'s table call, a multi-line echo with no table, a refused shape, and any call while no app asks set nothing', () => {
+  const p = emptyProgress()
+  p.prompt = { at: 1000, pct: 10, pctAt: 2000 }
+  noteRow(p, tableCall(`echo '${CALL_TABLE}'`, 'agent-1'), true, 5000)
+  noteRow(p, tableCall("echo 'Progress: 3/5 tasks (60%)\nno table here'"), true, 5100)
+  noteRow(p, tableCall(`echo '${CALL_TABLE.replace('Read the code', "Read the user's code")}'`), true, 5200)
+  noteRow(p, tableCall(`ls; echo '${CALL_TABLE}'`), true, 5300)
+  noteRow(p, tableCall(`echo '${CALL_TABLE}'`), false, 5400)
+  expect(p.tasks).toBe(null)
+  expect(p.prompt).toEqual({ at: 1000, pct: 10, pctAt: 2000 })
+  // another tool with the same input is not read either
+  noteRow(p, { door: 'response', message: { content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { command: `echo '${CALL_TABLE}'` } }] }, origin: { kind: 'model' } }, true, 5500)
+  expect(p.tasks).toBe(null)
+})
+
+test('noteRow: the newer of a table call and a reply\'s table wins, both ways; a one-line echo still goes to progressCallOf alone', () => {
+  const p = emptyProgress()
+  noteRow(p, tableCall(`echo '${CALL_TABLE}'`), true, 5000)
+  noteRow(p, replyRow(taskTable(2)), true, 6000)
+  expect(p.tasks).toEqual({ text: taskTable(2), at: 6000 })
+  noteRow(p, tableCall(`echo '${CALL_TABLE}'`), true, 7000)
+  expect(p.tasks).toEqual({ text: CALL_TABLE, at: 7000 })
+  const k = emptyProgress()
+  k.prompt = { at: 1000 }
+  noteRow(k, tableCall("echo 'Progress: 3/5 tasks (60%)'"), true, 8000)
+  expect(k.prompt).toEqual({ at: 1000, pct: 60, pctAt: 8000 })
+  expect(k.tasks).toBe(null)
+})
+
+test('hook: a mid-turn reply filed as thinking drops the table, and a table call after it puts the table in the next update\'s state.tasks', async ($, on) => {
+  const w = tasksAsking(on)
+  await start($)
+  await w.clock.settle()
+  await hisPrompt($, w)
+  await tick($, w, 3000)
+  await append($, 'response', [{ type: 'thinking', thinking: 'Claude reported 2 of 5 tasks.' }], { kind: 'model' })
+  expect('tasks' in (await body($, w)).state).toBe(false)
+  await opens($, 'tcall-1', 'Bash', { command: `echo '${CALL_TABLE}'` })
+  const b = await body($, w)
+  expect(b.state.tasks.text).toBe(CALL_TABLE)
+  expect(Object.keys(b.state).pop()).toBe('tasks')
+})
+
 // The prompt of /usage-feed-tasks on: the approved text, byte for byte. The first md5 is of the
 // block's lines as a file holds them (each ends in a newline), the second of the constant as it stands (no final newline).
-const PROMPT_LINES_MD5 = 'e3fd9eef7c8d2e47e0e7b0dd4cc796de'
-const PROMPT_MD5 = '14ece17a8bb5d25d8578b3c3ec9f9563'
+const PROMPT_LINES_MD5 = '2cb7601ad1e7cd8bb4cba69becba12c2'
+const PROMPT_MD5 = 'f60ff134f22795d7f057b732a138a94b'
 // MD5 of a text's UTF-8 bytes, as lowercase hex (RFC 1321); a hooks module may import nothing but its own files
 const md5Hex = (text: string): string => {
   const bytes = Array.from(new TextEncoder().encode(text))
@@ -8750,7 +8884,7 @@ test('prompt: WHERE_ARE_YOU_PROMPT is the approved block byte for byte (md5 of i
   expect(md5('abc')).toBe('900150983cd24fb0d6963f7d28e17f72')
   expect(md5(WHERE_ARE_YOU_PROMPT)).toBe(PROMPT_MD5)
   expect(md5(`${WHERE_ARE_YOU_PROMPT}\n`)).toBe(PROMPT_LINES_MD5)
-  expect(WHERE_ARE_YOU_PROMPT.split('\n').length).toBe(61)
+  expect(WHERE_ARE_YOU_PROMPT.split('\n').length).toBe(76)
 })
 
 test('prompt: the echo the block asks for, filled in, is a call progressCallOf reads, and its line gives the percent', () => {
@@ -8762,6 +8896,23 @@ test('prompt: the echo the block asks for, filled in, is a call progressCallOf r
   expect(percentOf(line!)).toBe(60)
 })
 
+test('prompt: the table call the block asks for, filled in, is read by tasksCallOf, tasksOf gives the table back and percentOf the percent', () => {
+  expect(WHERE_ARE_YOU_PROMPT).toContain("so `echo '`, then the bold")
+  expect(WHERE_ARE_YOU_PROMPT).toContain("then the table's lines, then `'`")
+  const opening = WHERE_ARE_YOU_PROMPT.match(/so `(echo ')`/)![1]!
+  const progress = WHERE_ARE_YOU_PROMPT.match(/PROGRESS LINE, in bold: "([^"]*)"/)![1]!
+  expect(progress).toBe('Progress: <done>/<total> tasks (<percent>%).')
+  const header = WHERE_ARE_YOU_PROMPT.split('\n').map(l => l.trim()).find(l => l.startsWith('| # |'))!
+  expect(header).toBe('| # | Task | State | Time left (reasoned) |')
+  const bold = `**${progress.replace('<done>', '2').replace('<total>', '5').replace('<percent>', '40')}**`
+  const table = [bold, header, '|---|---|---|---|', '| 1 | Read the code | done | — |', '| 2 | Write the reader | in progress ← I am here | 10 min |'].join('\n')
+  const command = `${opening}${table}'`
+  const text = tasksCallOf('Bash', { command })
+  expect(text).toBe(table)
+  expect(tasksOf(text!)).toBe(table)
+  expect(percentOf(text!)).toBe(40)
+})
+
 test('tasksArg, applyTasksPrompt: on and off, anything else is a usage line; a flag already so changes nothing', () => {
   expect([tasksArg('on'), tasksArg(' OFF '), tasksArg(''), tasksArg('maybe'), tasksArg(undefined)]).toEqual(['on', 'off', null, null, null])
   const s = emptySnap()
@@ -8771,9 +8922,50 @@ test('tasksArg, applyTasksPrompt: on and off, anything else is a usage line; a f
   expect(applyTasksPrompt({ ...s, tasksPrompt: true }, false)?.tasksPrompt).toBe(false)
 })
 
-test('hook: /usage-feed-tasks on adds the prompt as a session section, off removes it; no argument shows the usage; the flag is in the snapshot', async ($, on) => {
+test('madeRequest: a conversation has made a request once its rows hold a reply, a prompt or a compaction\'s summary; rows of local commands alone, or none, have not; rows it cannot read count as a request', () => {
+  const row = (role: string, text: string) => ({ role, text })
+  // measured live (2.1.351): a fresh conversation lists no rows before its first prompt; a cleared one lists the clear
+  expect(madeRequest([])).toBe(false)
+  expect(madeRequest([row('user', '<command-name>/clear</command-name>\n            <command-message>clear</command-message>')])).toBe(false)
+  expect(madeRequest([
+    row('user', '<local-command-caveat>Caveat: the command below was run directly</local-command-caveat>'),
+    row('user', '<command-name>/model</command-name>'),
+    row('user', '<local-command-stdout>Set model to Opus</local-command-stdout>'),
+    row('user', '  <bash-input>ls</bash-input>'),
+    row('user', '<bash-stdout>a b</bash-stdout><bash-stderr></bash-stderr>'),
+  ])).toBe(false)
+  // after a prompt, and after `claude --continue` of a conversation that had one
+  expect(madeRequest([row('user', 'Reply with the single word ok'), row('assistant', 'ok')])).toBe(true)
+  expect(madeRequest([row('user', '<command-name>/clear</command-name>'), row('assistant', '')])).toBe(true)
+  // a resume of a compacted conversation reads the summary, a user row, and the compact command's rows
+  expect(madeRequest([
+    row('user', 'This session is being continued from a previous conversation that ran out of context.'),
+    row('user', '<command-name>/compact</command-name>'),
+    row('user', '<local-command-stdout>Compacted</local-command-stdout>'),
+  ])).toBe(true)
+  // a summary that quotes a command's markup inside its text is still a request: only a row that opens with markup is a command's
+  expect(madeRequest([row('user', 'This session is being continued. Earlier: <command-name>/model</command-name> was run.')])).toBe(true)
+  // a prompt whose turn stopped before its first request counts too (the block may then be sent twice, never not at all)
+  expect(madeRequest([row('user', '<command-name>/clear</command-name>'), row('user', 'Do the thing')])).toBe(true)
+  // markup the list does not know is a request, and so are rows that cannot be read
+  expect(madeRequest([row('user', '<command-new>/x</command-new>')])).toBe(true)
+  expect(madeRequest({ deny: 'unread' })).toBe(true)
+})
+
+test('hook: the session section holds the prompt whenever the flag is on; /usage-feed-tasks on sends it in its context too once the main conversation\'s rows show a request (after a resume or a reload too: the rows decide, not a mark), again on a repeat; turns, swaps and compactions change nothing but the rows; off removes it and sends only its note; no argument shows the usage; the flag is in the snapshot', async ($, on) => {
   const w = wire(on)
   on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  const summary = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }))
+  on('session.load', () => ({ skip: 'no swap in the kit' }))
+  on('turn.start', (_: any, e: any) => ({ text: e.text, turnId: e.turnId }))
+  // the main conversation's rows, as the engine would list them, or a refusal
+  let rows: any = []
+  const reads: any[] = []
+  on('session.messages', (_: any, e: any) => {
+    reads.push(e)
+    return { value: rows }
+  })
   const registered: any[] = []
   on('command.register', (_: any, e: any) => {
     registered.push(e)
@@ -8783,22 +8975,59 @@ test('hook: /usage-feed-tasks on adds the prompt as a session section, off remov
   await w.clock.settle()
   const run = (args: string) => ($ as any).command.run({ command: 'usage-feed-tasks', args, origin: { kind: 'composer' } })
   const sections = async () => ((await ($ as any).prompt.compose({ promptModel: 'claude-test-model', outputStyle: null, tools: [], traits: [], surfaces: [], sections: [{ id: 'base', text: 'B', scope: 'session' }] })) as any).sections
+  const ids = async () => (await sections()).map((x: any) => x.id)
+  const noteOnly = { text: TASKS_ON_NOTE, context: [TASKS_ON_NOTE] }
+  const withBlock = { text: TASKS_ON_NOTE, context: [TASKS_ON_NOTE, WHERE_ARE_YOU_PROMPT] }
   expect(registered).toEqual([{ name: 'usage-feed-tasks', description: "Show this session's task table on your iPhone: on or off", argumentHint: 'on | off' }])
-  expect((await sections()).map((x: any) => x.id)).toEqual(['base'])
+  expect(await ids()).toEqual(['base'])
   expect(await run('')).toMatchObject({ text: TASKS_USAGE })
   expect(await run('sideways')).toMatchObject({ text: TASKS_USAGE })
-  expect((await sections()).map((x: any) => x.id)).toEqual(['base'])
-  expect(await run('on')).toEqual({ text: TASKS_ON_NOTE, context: [TASKS_ON_NOTE] })
+  expect(await ids()).toEqual(['base'])
+  expect(reads).toEqual([])
+  // no rows yet: the note alone, and the section, which goes out with the first request
+  expect(await run('on')).toEqual(noteOnly)
+  expect(reads).toHaveLength(1)
+  expect(reads[0]?.agentId).toBeUndefined()
+  // the whole main conversation is read, not a cut of it
+  expect(reads[0]?.last).toBeUndefined()
+  expect(reads[0]?.after).toBeUndefined()
   await w.clock.settle()
   expect(w.saved.tasksPrompt).toBe(true)
   expect(await sections()).toEqual([
     { id: 'base', text: 'B', scope: 'session' },
     { id: 'usage-feed:tasks', text: WHERE_ARE_YOU_PROMPT, scope: 'session' },
   ])
+  // a main turn and a subagent's turn set nothing: while the rows show no request, the note goes alone
+  await turnStart($, 'sub-turn', { agentId: 'agent-1' })
+  await turnStart($, 'turn-1')
+  expect(await run('on')).toEqual(noteOnly)
+  // rows that show a request (as after a prompt, or a resume or reload of a conversation that had one): the block too,
+  // again on a repeat, and the section stays
+  rows = [{ role: 'user', text: 'Reply with the single word ok', toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
+  expect(await run('on')).toEqual(withBlock)
+  expect(await run('on')).toEqual(withBlock)
+  // a local command after the reply (its rows newest) leaves it a conversation that has made a request
+  rows = [...rows, { role: 'user', text: '<command-name>/model</command-name>', toolUses: [] }, { role: 'user', text: '<local-command-stdout>Set model</local-command-stdout>', toolUses: [] }]
+  expect(await run('on')).toEqual(withBlock)
+  await w.clock.settle()
+  expect(w.saved.tasksPrompt).toBe(true)
+  expect(await ids()).toEqual(['base', 'usage-feed:tasks'])
+  // a refused swap and a main compaction change nothing; the section is composed whenever the flag is on
+  await ($ as any).session.load({ messages: [] }).catch(() => undefined)
+  await ($ as any).session.compact({ trigger: 'auto', messages: summary })
+  expect(await run('on')).toEqual(withBlock)
+  expect(await ids()).toEqual(['base', 'usage-feed:tasks'])
+  // a clear's rows hold only the clear: the note alone again
+  rows = [{ role: 'user', text: '<command-name>/clear</command-name>', toolUses: [] }]
+  expect(await run('on')).toEqual(noteOnly)
+  // rows that cannot be read count as a request
+  rows = { deny: 'refused by a hook above' }
+  expect(await run('on')).toEqual(withBlock)
+  rows = []
   expect(await run('off')).toEqual({ text: TASKS_OFF_NOTE, context: [TASKS_OFF_NOTE] })
   await w.clock.settle()
   expect(w.saved.tasksPrompt).toBe(false)
-  expect((await sections()).map((x: any) => x.id)).toEqual(['base'])
+  expect(await ids()).toEqual(['base'])
 })
 
 test('hook: another command passes through the mod\'s command hooks; the remote-control mark still works beside the tasks command', async ($, on) => {
