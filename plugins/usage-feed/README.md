@@ -514,6 +514,14 @@ answers are `{"allow":true}` and `{"allow":false}`.
   invisible character but the newline is removed. `at` is when the table was read. It is kept after the session comes
   to rest, replaced by a later table, and forgotten by a clear or the session's end. A table in a subagent's reply is not
   read. When a body is over its limit, `tasks` is the first thing left out.
+- **Whether it is on** (since 1.21.0): until the conversation has had a table, the same app is also sent
+  `state.tasks_on`, `true` while `/usage-feed-tasks on` is set in the session and `false` otherwise, in every update,
+  right before `tasks`, so that it can tell a session that has the setting off from one that has it on and has written
+  no table yet. Once the mod has held a table at a send, the key is left out until a clear or a resume, even after the
+  table is emptied (no app asking any more, a reload of the mod, a body over its limit): the snapshot keeps that a table
+  was had. It is also left
+  out where the engine refused the command's name. devTopSessions shows, where a session's table would be, a line that
+  says how to turn it on, only while the key says `false` and the session has no table.
 - **The table as a call** (since 1.20.0): a main-session Bash call whose whole command is `echo '<text>'` or
   `echo "<text>"`, the text over any number of lines, is read as a reply's text is: the table found in it is kept and
   sent as above, and while a prompt is running the Progress line above that table also sets `state.prompt.pct`. Only
@@ -548,6 +556,9 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.21.0**: an app that asks for the task table is also told whether `/usage-feed-tasks on` is set in the
+  session (`state.tasks_on`, "The task table"), until the conversation has had a table, so that devTopSessions can say
+  how to turn it on where a session has never had one. Nothing else changes.
 - **1.20.0**: a session can send its task table on purpose with a Bash call. A reply in the middle of a turn can reach
   Claude Code's record as a short summary that drops the table, so the table was not kept. The mod now also reads a
   main-session Bash call whose whole command is `echo '<text>'` or `echo "<text>"` over several lines (no quote, `$`,

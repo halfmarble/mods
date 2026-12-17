@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.20.0'
+export const MOD_VERSION = '1.21.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -721,6 +721,9 @@ export const buildRecord = (r: RecordIn) => {
 // reply said "hand", after the keys above. extra.cid, extra.cdone and extra.cflags: the command id on offer, the last one acted on and the
 // flags (cflagsOf, sent only while not 0), given only for an app whose reply said "cmds", after the keys above.
 // extra.tasks: the session's task table, {text, at} (tasksOf), given only for an app whose reply said "tasks", last in state.
+// extra.tasksOn: whether /usage-feed-tasks is on in this session (snap.tasksPrompt), given only for an app whose reply said
+// "tasks", while the command is served and the conversation has had no table (snap.tasksHad), right before tasks; sent as
+// state.tasks_on, so that the app can tell "off" from "on with no table yet".
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -729,7 +732,7 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
-  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number; tasks?: TasksOut | null } = {},
+  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number; tasksOn?: boolean; tasks?: TasksOut | null } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
@@ -755,6 +758,7 @@ export const buildUpdate = (
     ...(extra.cid != null ? { cid: extra.cid } : {}),
     ...(extra.cdone != null ? { cdone: extra.cdone } : {}),
     ...(extra.cflags != null && extra.cflags !== 0 ? { cflags: extra.cflags } : {}),
+    ...(extra.tasksOn != null ? { tasks_on: extra.tasksOn } : {}),
     ...(extra.tasks != null ? { tasks: extra.tasks } : {}),
   },
   ...(tabs !== null ? { tabs } : {}),
@@ -892,7 +896,11 @@ const LOCAL_COMMAND_ROW = /^\s*<(command-name|command-message|command-args|local
 export const madeRequest = (rows: readonly { role: string; text: string }[] | { deny: string }): boolean =>
   !Array.isArray(rows) || rows.some(r => r.role === 'assistant' || !LOCAL_COMMAND_ROW.test(r.text))
 
-export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => ({ ...snap, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false })
+// A clear also forgets that the conversation had a task table (tasksHad, left out: absent is false); the /usage-feed-tasks setting stays
+export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => {
+  const { tasksHad: _had, ...kept } = snap
+  return { ...kept, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false }
+}
 
 // ---------------------------------------------------------------- what a waiting session asks, and where it runs
 

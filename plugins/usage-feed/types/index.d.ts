@@ -28,6 +28,9 @@ export type UsageFeedSnap = {
   readings?: Readings
   // Whether /usage-feed-tasks on has added the task-table prompt to this session's system prompt; absent, read as off
   tasksPrompt?: boolean
+  // Whether this conversation has had a task table (set at the first send that holds one, forgotten by a clear); absent in
+  // snapshots saved by 1.20.0 and earlier, read as false
+  tasksHad?: boolean
 }
 
 declare module 'claude-code' {

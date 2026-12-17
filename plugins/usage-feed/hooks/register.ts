@@ -1028,6 +1028,24 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   } catch {
     readings = {}
   }
+  // Whether this conversation has had a task table: kept in the snapshot (tasksHad), so that what empties the table later (no
+  // app asking any more, a reload of the mod, a body over its limit) does not make it a session that never had one; written once,
+  // as readings is; afterClear forgets it. Should the write fail, this send still counts the table as had
+  let tasksHad = snap.tasksHad === true
+  if (!tasksHad && ctx.pp.tasks !== null) {
+    tasksHad = true
+    try {
+      await serial(ctx, async () => {
+        const s = await getSnap($, ctx)
+        if (s.tasksHad === true) return
+        const written = { ...s, tasksHad: true }
+        await $.state.set(SNAP, written)
+        ctx.snap = written
+      })
+    } catch {
+      // the next send writes it
+    }
+  }
   const record = buildRecord({
     nowMs,
     sessionId,
@@ -1082,6 +1100,9 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
         ...(withSteps ? { step: progress.step, prompt: progress.prompt } : {}),
         ...(withHand && hid !== null ? { hid } : {}),
         ...(withCmds ? { cid, cdone, cflags } : {}),
+        // tasks_on only while this session's /usage-feed-tasks is served here and the conversation has had no table: the app
+        // shows its hint on false, so a session that has had one, or that cannot be given the command, sends none
+        ...(withTasks && ctx.tasksCmd && !tasksHad ? { tasksOn: snap.tasksPrompt === true } : {}),
         ...(withTasks && tasksOut !== null && tasksOut.at > 0 ? { tasks: tasksOut } : {}),
       })
       built.set(key, u)
