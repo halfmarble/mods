@@ -439,7 +439,8 @@ the question, and only to a devTopBars that said `"asks": 3`). devTopBars holds 
 answers `{}` (the mod asks again), `{"gone":true}` (devTopBars no longer takes an answer for that question) or
 `{"pick":[[1],[0,2]]}`, one list of option numbers for each question. The mod waits like this for as long as the
 question is open and for two hours at most. A refusal, an error, a reply it cannot read, `{"gone":true}` or an empty
-`{}` that comes back within a second ends the waiting. When the waiting ends like this, or after the two hours, while
+`{}` that comes back within a second, from every devTopBars it asks, ends the waiting (one that answers so is no longer
+asked, and the others still are). When the waiting ends like this, or after the two hours, while
 the question is still open, the mod takes the id off the question in what it sends next, so that devTopBars stops
 offering the question for an answer; it can still be answered in the terminal.
 
@@ -498,7 +499,7 @@ answers are `{"allow":true}` and `{"allow":false}`.
   a Yes there, nothing tells the mod until the tool has finished or failed; the waiting ends then, by the tool's name
   and input. An answer from the phone that arrives after that is not used.
 - **A failure never allows.** A refusal, an error, a reply the mod cannot read, `{"gone":true}`, an empty `{}` within a
-  second, or an answer of the other kind (a question's pick) ends the waiting and leaves the request to the dialog on
+  second, or an answer of the other kind (a question's pick), from every devTopBars it asks, ends the waiting and leaves the request to the dialog on
   your Mac; the text, the folder and the id then leave what the mod sends next.
 - A devTopBars that says `"asks": 3` or less is never sent the text, the folder or the id, and is never asked for an
   answer to a tool request.
@@ -562,6 +563,10 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.22.1**: two fixes. When the mod feeds more than one devTopBars and waits for an answer from your iPhone, one that
+  refuses or fails no longer ends the waiting: that app is no longer asked, and the others still are. And a bundle ID
+  in `extraBundleIds` takes a dot only between two other characters, so an ID such as `com..example` or `.example` is
+  not fed. Nothing else changes.
 - **1.22.0**: a new option, `tasksDefault` (Options): set to `on`, every new session but a scripted one (`claude -p`, or
   one started through the Agent SDK) starts with `/usage-feed-tasks on` already set, so the task-table block goes out in
   the system prompt with the first request; a session where `off` is typed stays off. It is `off` by default, and nothing
@@ -661,7 +666,8 @@ answers are `{"allow":true}` and `{"allow":false}`.
 ## Options
 
 `extraBundleIds`: a comma-separated list of other devTopBars builds' bundle IDs to feed as well, four at most, each made
-of letters, digits, dots and dashes. Empty by default; the release app's ID is always fed. Set it at install:
+of letters, digits, dots and dashes,
+a dot only between two other characters. Empty by default; the release app's ID is always fed. Set it at install:
 
 ```
 claude plugin install usage-feed --marketplace halfmarble/mods --config extraBundleIds=com.example.build

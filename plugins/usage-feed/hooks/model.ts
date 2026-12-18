@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.22.0'
+export const MOD_VERSION = '1.22.1'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -587,14 +587,15 @@ export const agentsToSend = (agents: Record<string, string>, nowS: number): Reco
   return Object.fromEntries(live.filter(e => kept.has(e[0])))
 }
 
-// The bundle IDs to feed: the release ID, then the valid ones of the option (comma-separated, four at most)
+// The bundle IDs to feed: the release ID, then the valid ones of the option (comma-separated, four at most); each 1 to 64 letters, digits, dashes and dots, a dot only between two other
+// characters, so that no ID is `.` or `..` or ends in a dot (it names a folder in the socket's path)
 export const candidateIds = (extra: unknown): string[] => {
   const ids = [RELEASE_BUNDLE_ID]
   if (typeof extra !== 'string') return ids
   let n = 0
   for (const part of extra.split(',')) {
     const id = part.trim()
-    if (!/^[A-Za-z0-9.-]{1,64}$/.test(id) || ids.includes(id)) continue
+    if (id.length > 64 || !/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/.test(id) || ids.includes(id)) continue
     if (n >= EXTRA_IDS_MAX) break
     ids.push(id)
     n += 1

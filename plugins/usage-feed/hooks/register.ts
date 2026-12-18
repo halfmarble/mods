@@ -1392,36 +1392,48 @@ export const register: Register = (on, options) => {
       // A permit is asked only of apps that take permits: one that serves answers alone was never given its id, would
       // say gone, and so end the wait
       const serving = mine.kind === 'permit' ? ctx.wire.permits : ctx.wire.answers
+      // Each polled app has at most one fetch in flight (pending), kept across turns of the loop: the first to settle is
+      // looked at and the others go on. A pick (for a permit, an allow or a deny) answers the request. An app whose fetch
+      // gives anything else (a refusal, a non-200, gone, a {} back at once, the other kind, picks that do not fit) is
+      // dropped and the wait goes on with the others; a {} held a second or more asks that app again
+      type Settled = { app: string; t1: number; reply: ReturnType<typeof parseAnswerReply> }
+      const pending = new Map<string, Promise<Settled>>()
+      const dropped = new Set<string>()
       while (typeof home === 'string' && home !== '') {
         for (const id of ctx.candidates) if (serving.has(id)) mine.polled.add(id)
         const now = ctx.candidates.filter(id => serving.has(id))
-        const apps = now.length > 0 ? now : ctx.candidates.filter(id => mine.polled.has(id))
+        const apps = (now.length > 0 ? now : ctx.candidates.filter(id => mine.polled.has(id))).filter(id => !dropped.has(id))
         if (mine.stopped || ctx.closed || next.signal.aborted || apps.length === 0 || answerWaitOver(t0, await $.clock.now())) break
-        const t1 = await $.clock.now()
         // The fetch is awaited as it is, never raced against a timer: a timer's time counts against the hook's 10 s, a
         // fetch's does not (measured); each app's fetch gives its parsed reply, a refusal or a non-200 gives 'bad'
-        const reply = await Promise.race(
-          apps.map(app =>
+        for (const app of apps) {
+          if (pending.has(app)) continue
+          const t1 = await $.clock.now()
+          pending.set(
+            app,
             $.http.fetch(`http://localhost/v1/answer/${mine.id}`, { method: 'GET', socketPath: socketPath(home, app), timeoutMs: ANSWER_FETCH_TIMEOUT_MS }).then(
-              res => (res.status === 200 ? parseAnswerReply(res.text) : ({ kind: 'bad' } as const)),
-              () => ({ kind: 'bad' }) as const,
+              (res): Settled => ({ app, t1, reply: res.status === 200 ? parseAnswerReply(res.text) : { kind: 'bad' } }),
+              (): Settled => ({ app, t1, reply: { kind: 'bad' } }),
             ),
-          ),
-        )
+          )
+        }
+        const { app, t1, reply } = await Promise.race([...pending.values()])
+        pending.delete(app)
         if (reply.kind === 'none' && (await $.clock.now()) - t1 >= 1000) continue
         if (mine.stopped || ctx.closed || next.signal.aborted) break
         if (mine.kind === 'permit') {
           // Only a parsed allow or deny, fetched for this request's id, answers it; a pick or anything else does not
-          if (reply.kind !== 'permit') break
-          // The request is answered: the tool runs or the session goes on, so the main thread is busy (a deny raises no
-          // event of its own to say so)
-          void observe($, ctx, steps(handWordStep(ctx, undefined, 'busy'), wordStep(undefined, 'busy')))
-          return reply.allow ? { decision: { behavior: 'allow' } } : { decision: { behavior: 'deny', message: PERMIT_DENY_MESSAGE } }
+          if (reply.kind === 'permit') {
+            // The request is answered: the tool runs or the session goes on, so the main thread is busy (a deny raises no
+            // event of its own to say so)
+            void observe($, ctx, steps(handWordStep(ctx, undefined, 'busy'), wordStep(undefined, 'busy')))
+            return reply.allow ? { decision: { behavior: 'allow' } } : { decision: { behavior: 'deny', message: PERMIT_DENY_MESSAGE } }
+          }
+        } else if (reply.kind === 'pick') {
+          const answers = answersFrom(e.tool_input, reply.pick)
+          if (answers !== null) return { decision: { behavior: 'allow', updatedInput: { ...(e.tool_input as object), answers } } }
         }
-        if (reply.kind !== 'pick') break
-        const answers = answersFrom(e.tool_input, reply.pick)
-        if (answers === null) break
-        return { decision: { behavior: 'allow', updatedInput: { ...(e.tool_input as object), answers } } }
+        dropped.add(app)
       }
     } catch {
       // no answer from the phone: what the hooks beneath returned stands
