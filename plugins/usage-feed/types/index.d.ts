@@ -26,7 +26,8 @@ export type UsageFeedSnap = {
   // Each limit window's figure with the time the mod first saw it (nextReadings), so that a reload of the mod keeps the
   // times; absent in snapshots saved by 1.11.0 and earlier and before a session's first update, read as no readings yet
   readings?: Readings
-  // Whether /usage-feed-tasks on has added the task-table prompt to this session's system prompt; absent, read as off
+  // Whether the task-table prompt is in this session's system prompt: set by /usage-feed-tasks on or off, or at the
+  // session's start by the option tasksDefault where it was never set; absent, read as off
   tasksPrompt?: boolean
   // Whether this conversation has had a task table (set at the first send that holds one, forgotten by a clear); absent in
   // snapshots saved by 1.20.0 and earlier, read as false

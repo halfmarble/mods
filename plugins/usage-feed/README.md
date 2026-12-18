@@ -28,8 +28,8 @@ claude plugin install usage-feed --marketplace halfmarble/mods
 In the Claude desktop app: click + next to the prompt box, then Plugins, Add marketplace with `halfmarble/mods`, then
 Add plugin.
 
-If the install says that 1 userConfig option is not yet set, that is `extraBundleIds` (Options, below): it is empty
-by default and can be left so.
+If the install says that 1 or 2 userConfig options are not yet set, those are whichever of `extraBundleIds` and
+`tasksDefault` (Options, below) the install did not set: each has a default and can be left so.
 
 New sessions send from their start; a session that is already running starts after `/reload-plugins`. To remove the
 mod: `claude plugin uninstall usage-feed@halfmarble`.
@@ -550,12 +550,23 @@ answers are `{"allow":true}` and `{"allow":false}`.
   answered, or one where Claude Code does not let the mod read the conversation. `off` tells Claude to follow none of the block's
   instructions and to send no table or progress calls for it, and takes the block out of the system prompt from the next
   compaction or `/clear`; it cannot take back a copy already sent in the conversation.
-  The setting is per session and is off in a new one. Reading the table does not depend on the command: a session that
+  The setting is per session and is off in a new one, unless the option `tasksDefault` is `on` (Options): then each
+  session but a scripted run (`claude -p`, or a session started through the Agent SDK) starts with it on, set before the
+  session's first prompt, so the block goes out in the system prompt with the first request, as when `on` is typed
+  before it; `off` typed in a session keeps that session off, a clear included (a resume in a new process not tried). A
+  resumed conversation that never had the setting is set on too (not tried), but its system prompt was sent before, so
+  the block reaches Claude there from the next compaction or `/clear`; type `/usage-feed-tasks on` in it to send the
+  block at once. Reading the table does not depend on the command: a session that
   prints such a table without it is read too. If Claude Code refuses the command's name, the command is not offered and
   nothing is added to the prompt.
 
 ## Changes
 
+- **1.22.0**: a new option, `tasksDefault` (Options): set to `on`, every new session but a scripted one (`claude -p`, or
+  one started through the Agent SDK) starts with `/usage-feed-tasks on` already set, so the task-table block goes out in
+  the system prompt with the first request; a session where `off` is typed stays off. It is `off` by default, and nothing
+  else changes. Measured in new conversations, asked in their first turn whether the system prompt asks for a numbered
+  task table: with the option on, Claude quoted the block's first words; with it off, it answered that there is none.
 - **1.21.0**: an app that asks for the task table is also told whether `/usage-feed-tasks on` is set in the
   session (`state.tasks_on`, "The task table"), until the conversation has had a table, so that devTopSessions can say
   how to turn it on where a session has never had one. Nothing else changes.
@@ -655,6 +666,19 @@ of letters, digits, dots and dashes. Empty by default; the release app's ID is a
 ```
 claude plugin install usage-feed --marketplace halfmarble/mods --config extraBundleIds=com.example.build
 ```
+
+`tasksDefault`: `on` makes every new session start with `/usage-feed-tasks on` already set (see "The task table"), except
+a scripted one: a session that is not interactive and was started through `claude -p` or the Agent SDK;
+`off`, the default, leaves it off until you type it. `true` counts as `on`, case and spaces aside; any other value is
+`off`. Set it at install with `--config tasksDefault=on`, or on an install you have already, after updating to 1.22.0
+or later, from a shell (the options you leave out keep their values), then start a new session:
+
+```
+echo '{"tasksDefault":"on"}' | claude plugin configure usage-feed@halfmarble --values-stdin
+```
+
+Claude Code's own install message also names `/plugin configure usage-feed@halfmarble`, run inside a session, for
+setting the options.
 
 ## Development
 

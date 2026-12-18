@@ -128,6 +128,9 @@ import {
   TASKS_USAGE,
   tasksArg,
   applyTasksPrompt,
+  applyTasksDefault,
+  scriptedRun,
+  tasksDefaultOn,
   madeRequest,
   progressOf,
   removeLoop,
@@ -389,7 +392,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.21.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.22.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -405,7 +408,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.21.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.22.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1129,7 +1132,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.21.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.22.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2205,7 +2208,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.21.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.22.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2246,7 +2249,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.21.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.22.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -5090,7 +5093,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.21.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.22.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5205,7 +5208,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.21.0')
+  expect(b.mod).toBe('1.22.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -7455,7 +7458,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.21.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.22.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7763,7 +7766,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.21.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.22.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7878,7 +7881,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.21.0')
+  expect(cmdPost(w).mod).toBe('1.22.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7895,7 +7898,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.21.0')
+  expect(b.mod).toBe('1.22.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -8815,6 +8818,111 @@ test('hook: a session whose /usage-feed-tasks the engine refused sends no tasks_
   const b = await body($, w)
   expect(b.state).toHaveProperty('main')
   expect('tasks_on' in b.state).toBe(false)
+})
+
+// The install option tasksDefault (1.22.0): every new session starts with /usage-feed-tasks on
+test('tasksDefaultOn: "on" or "true" in any case with spaces around, or true; anything else is off', () => {
+  for (const v of ['on', 'ON', ' On ', 'true', 'TRUE', true]) expect(tasksDefaultOn(v)).toBe(true)
+  for (const v of ['off', '', ' ', 'yes', '1', 'onn', 'o n', undefined, null, false, 1, {}, ['on']]) expect(tasksDefaultOn(v)).toBe(false)
+})
+
+test('applyTasksDefault: sets the flag only where the session has never set it', () => {
+  expect(applyTasksDefault(emptySnap())?.tasksPrompt).toBe(true)
+  expect(applyTasksDefault({ ...emptySnap(), tasksPrompt: false })).toBeNull()
+  expect(applyTasksDefault({ ...emptySnap(), tasksPrompt: true })).toBeNull()
+  const s = { ...emptySnap(), seq: 7, main: 'idle 5', tasksHad: true }
+  expect(applyTasksDefault(s)).toEqual({ ...s, tasksPrompt: true })
+})
+
+const tasksSections = async ($: any) =>
+  (((await $.prompt.compose({ promptModel: 'claude-test-model', outputStyle: null, tools: [], traits: [], surfaces: [], sections: [{ id: 'base', text: 'B', scope: 'session' }] })) as any).sections as any[])
+
+test('hook: with tasksDefault on, a new session has the flag on from its start: the section in the first compose, tasks_on true, and off typed later stays off over a second start', { options: { tasksDefault: 'on' } }, async ($, on) => {
+  const w = tasksAsking(on)
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('session.messages', () => ({ value: [] }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  await start($)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBe(true)
+  expect(await tasksSections($)).toEqual([
+    { id: 'base', text: 'B', scope: 'session' },
+    { id: 'usage-feed:tasks', text: WHERE_ARE_YOU_PROMPT, scope: 'session' },
+  ])
+  expect((await body($, w)).state.tasks_on).toBe(true)
+  expect(await ($ as any).command.run({ command: 'usage-feed-tasks', args: 'off', origin: { kind: 'composer' } })).toEqual({ text: TASKS_OFF_NOTE, context: [TASKS_OFF_NOTE] })
+  expect(w.saved?.tasksPrompt).toBe(false)
+  await start($)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBe(false)
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base'])
+  expect((await body($, w)).state.tasks_on).toBe(false)
+})
+
+test('hook: with tasksDefault on, a snapshot that has the flag off (after a reload) stays off', { options: { tasksDefault: 'on' } }, async ($, on) => {
+  const w = tasksAsking(on, { seed: { seq: 41, main: `idle ${NOW / 1000}`, agents: {}, interactive: true, tasksPrompt: false } })
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  await start($)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBe(false)
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base'])
+  expect((await body($, w)).state.tasks_on).toBe(false)
+})
+
+test('hook: with tasksDefault off, or not set, a new session starts with the flag unset and no section', { options: { tasksDefault: 'off' } }, async ($, on) => {
+  const w = tasksAsking(on)
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  await start($)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBeUndefined()
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base'])
+  expect((await body($, w)).state.tasks_on).toBe(false)
+})
+
+test('scriptedRun: not interactive and an sdk entry point; a desktop or terminal session, or any interactive one, is not', () => {
+  expect(scriptedRun(false, 'sdk-cli')).toBe(true)
+  expect(scriptedRun(false, 'sdk-ts')).toBe(true)
+  expect(scriptedRun(undefined, 'sdk-py')).toBe(true)
+  expect(scriptedRun(false, 'claude-desktop')).toBe(false)
+  expect(scriptedRun(false, 'cli')).toBe(false)
+  expect(scriptedRun(false, undefined)).toBe(false)
+  expect(scriptedRun(false, null)).toBe(false)
+  expect(scriptedRun(true, 'sdk-cli')).toBe(false)
+})
+
+test('hook: with tasksDefault on, a claude -p run (not interactive, entry point sdk-cli) is left unset, with no section', { options: { tasksDefault: 'on' } }, async ($, on) => {
+  const w = tasksAsking(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' } })
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  await start($, false)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBeUndefined()
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base'])
+})
+
+test('hook: with tasksDefault on, a desktop-app session (not interactive at session.start, entry point claude-desktop) starts with the flag on', { options: { tasksDefault: 'on' } }, async ($, on) => {
+  const w = tasksAsking(on, { home: { HOME: '/home/t', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' } })
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  await start($, false)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBe(true)
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base', 'usage-feed:tasks'])
+})
+
+test('hook: with tasksDefault on and the command name refused, nothing is set and nothing is added to the prompt', { options: { tasksDefault: 'on' } }, async ($, on) => {
+  const w = tasksAsking(on)
+  on('prompt.compose', (_: any, e: any) => ({ sections: e.sections }))
+  on('command.register', () => {
+    throw new Error('a built-in\'s name is refused')
+  })
+  await start($)
+  await w.clock.settle()
+  expect(w.saved?.tasksPrompt).toBeUndefined()
+  expect((await tasksSections($)).map((x: any) => x.id)).toEqual(['base'])
+  expect('tasks_on' in (await body($, w)).state).toBe(false)
 })
 
 test('afterClear: forgets that the conversation had a table, keeps the /usage-feed-tasks setting', () => {

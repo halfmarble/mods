@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.21.0'
+export const MOD_VERSION = '1.22.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -875,6 +875,22 @@ export const buildEnd = (seq: number, sessionId: string) => ({ v: WIRE_VERSION, 
 // The session's snapshot after /clear or a resume: the same process under a new id, main idle, no agents, no name
 // The snapshot with the task-table prompt on or off (/usage-feed-tasks); null when it is so already
 export const applyTasksPrompt = (snap: UsageFeedSnap, on: boolean): UsageFeedSnap | null => ((snap.tasksPrompt ?? false) === on ? null : { ...snap, tasksPrompt: on })
+
+// The install option tasksDefault: on for "on" or "true" (any case, spaces around ignored) or a true value; off for
+// anything else, an empty or missing option included
+export const tasksDefaultOn = (option: unknown): boolean => {
+  if (option === true) return true
+  const o = typeof option === 'string' ? option.trim().toLowerCase() : ''
+  return o === 'on' || o === 'true'
+}
+// The snapshot at a session's start with tasksDefault on: the task-table prompt on where the session has never set it
+// (tasksPrompt absent); null where /usage-feed-tasks on or off has set it, so a session where off was typed stays off
+export const applyTasksDefault = (snap: UsageFeedSnap): UsageFeedSnap | null => (snap.tasksPrompt === undefined ? applyTasksPrompt(snap, true) : null)
+// Whether a session is a scripted run, which tasksDefault leaves off: not interactive, and started through an SDK entry
+// point (CLAUDE_CODE_ENTRYPOINT 'sdk-cli' for claude -p, measured on Claude Code 2.1.335; any other 'sdk' one). A desktop
+// session is not interactive either at session.start, but its entry point is 'claude-desktop', so it is not one.
+export const scriptedRun = (isInteractive: unknown, entrypoint: unknown): boolean =>
+  isInteractive !== true && typeof entrypoint === 'string' && entrypoint.startsWith('sdk')
 
 // What /usage-feed-tasks does with its argument: 'on', 'off', or null for anything else (a usage line is then shown)
 export const tasksArg = (args: unknown): 'on' | 'off' | null => {

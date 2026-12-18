@@ -58,6 +58,9 @@ import {
   applyHandoff,
   applyWord,
   applyTasksPrompt,
+  applyTasksDefault,
+  scriptedRun,
+  tasksDefaultOn,
   madeRequest,
   askIdOf,
   askKey,
@@ -1202,6 +1205,9 @@ const noteRestAtEntry = async (ctx: Ctx, e: unknown): Promise<void> => {
 }
 
 export const register: Register = (on, options) => {
+  // The install option tasksDefault: each session but a scripted run starts with /usage-feed-tasks on, unless it has set it
+  // itself
+  const tasksDefault = tasksDefaultOn(options.tasksDefault)
   const ctx: Ctx = {
     candidates: candidateIds(options.extraBundleIds),
     inFlight: false,
@@ -1240,6 +1246,11 @@ export const register: Register = (on, options) => {
         ctx.tasksCmd = false
       }
       await update($, ctx, snap => (snap.interactive === e.isInteractive ? null : { ...snap, interactive: e.isInteractive }))
+      // With tasksDefault on, the flag is set before the first send and before the first prompt is composed, as an `on`
+      // typed before the first prompt sets it; only where the command is served, the session is no scripted run
+      // (scriptedRun) and it has never set the flag
+      if (tasksDefault && ctx.tasksCmd && !scriptedRun(e.isInteractive, await $.env.get('CLAUDE_CODE_ENTRYPOINT')))
+        await update($, ctx, applyTasksDefault)
       ensureTimer($, ctx)
       kick($, ctx)
     } catch {

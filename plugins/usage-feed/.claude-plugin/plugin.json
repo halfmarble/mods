@@ -1,6 +1,6 @@
 {
   "name": "usage-feed",
-  "version": "1.21.0",
+  "version": "1.22.0",
   "description": "Sends your Claude Code plan usage and each session's state to devTopBars, over a socket on your Mac; when you switch it on there, it also acts on the answers and commands you send from your iPhone.",
   "author": { "name": "Halfmarble LLC" },
   "license": "MIT",
@@ -11,6 +11,12 @@
       "title": "Extra bundle IDs",
       "description": "Comma-separated bundle IDs of other devTopBars builds to feed as well (four at most)",
       "default": ""
+    },
+    "tasksDefault": {
+      "type": "string",
+      "title": "Task table in new sessions",
+      "description": "on: every new session but a scripted one (claude -p) starts with /usage-feed-tasks on; off (the default): it starts off",
+      "default": "off"
     }
   }
 }
