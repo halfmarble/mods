@@ -39,6 +39,7 @@ import {
   asksToSend,
   cutText,
   pruneAsks,
+  keepsQuestion,
   surfaceOf,
   type Ask,
   afterClear,
@@ -394,7 +395,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.22.1', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.22.2', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -410,7 +411,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.22.1', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.22.2', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1134,7 +1135,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.22.1', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.22.2', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2210,7 +2211,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.22.1'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.22.2'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2251,7 +2252,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.22.1","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.22.2","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -2438,8 +2439,8 @@ test('ask: the main thread\'s question is sent while it waits, and cleared by ea
   const w = wire(on)
   await start($)
   const clears: [string, () => Promise<unknown>][] = [
-    ['PostToolUse', () => tool($)],
-    ['PostToolUseFailure', () => toolFail($)],
+    ['PostToolUse', () => tool($, { tool_name: 'AskUserQuestion' })],
+    ['PostToolUseFailure', () => toolFail($, { tool_name: 'AskUserQuestion' })],
     ['UserPromptSubmit', () => prompt($)],
     ['Stop', () => stop($)],
     ['StopFailure', () => stopFail($)],
@@ -2455,12 +2456,62 @@ test('ask: the main thread\'s question is sent while it waits, and cleared by ea
   }
 })
 
+test('ask pure: keepsQuestion: another tool\'s end leaves a waiting question; the question\'s own end, a permission or a thread that does not wait does not', () => {
+  const s = { ...emptySnap(), main: 'waiting 5', agents: { ag1: 'waiting 5', ag2: 'busy 5' } }
+  const asks = new Map<string, Ask>([['', ASKED], [askKey('ag1'), ASKED], [askKey('ag2'), ASKED]])
+  expect(keepsQuestion(s, asks, undefined, 'Bash')).toBe(true)
+  expect(keepsQuestion(s, asks, '', 'Read')).toBe(true)
+  expect(keepsQuestion(s, asks, undefined, undefined)).toBe(true)
+  expect(keepsQuestion(s, asks, undefined, 'AskUserQuestion')).toBe(false)
+  expect(keepsQuestion(s, asks, 'ag1', 'Bash')).toBe(true)
+  expect(keepsQuestion(s, asks, 'ag2', 'Bash')).toBe(false)
+  expect(keepsQuestion({ ...s, main: 'busy 6' }, asks, undefined, 'Bash')).toBe(false)
+  expect(keepsQuestion(s, new Map<string, Ask>([['', { kind: 'permission', tool: 'Bash' }]]), undefined, 'Read')).toBe(false)
+  expect(keepsQuestion(s, new Map<string, Ask>(), undefined, 'Bash')).toBe(false)
+})
+
+test('ask: a tool call that ends while the main thread waits at its question (sent before it in the same reply) leaves the word and the ask; the question\'s own end moves it; a permission is as before', async ($, on) => {
+  const w = wire(on)
+  await start($)
+  await askPerm($)
+  await w.clock.settle()
+  const n = w.sent.length
+  await tool($, { tool_name: 'Bash' })
+  await toolFail($, { tool_name: 'Read' })
+  await w.clock.settle()
+  // nothing changed, so nothing is sent; the heartbeat still carries the question
+  expect(w.sent.length).toBe(n)
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  expect([word(last(w).state.main), last(w).state.ask]).toEqual(['waiting', ASKED])
+  await tool($, { tool_name: 'AskUserQuestion' })
+  await w.clock.settle()
+  expect([word(last(w).state.main), last(w).state.ask]).toEqual(['busy', null])
+  // a permission's ask: any tool's end moves it, as before
+  await perm($, { tool_name: 'Bash', tool_input: { command: 'ls' } })
+  await w.clock.settle()
+  expect(word(last(w).state.main)).toBe('waiting')
+  await tool($, { tool_name: 'Read' })
+  await w.clock.settle()
+  expect([word(last(w).state.main), last(w).state.ask]).toEqual(['busy', null])
+  // a subagent's question: another tool of that agent leaves it; its own end moves it
+  await subStart($, 'ag1')
+  await askPerm($, { agent_id: 'ag1' })
+  await w.clock.settle()
+  await tool($, { agent_id: 'ag1', tool_name: 'Bash' })
+  await w.clock.settle()
+  expect([word(last(w).state.agents.ag1), last(w).state.agent_asks]).toEqual(['waiting', { ag1: ASKED }])
+  await tool($, { agent_id: 'ag1', tool_name: 'AskUserQuestion' })
+  await w.clock.settle()
+  expect([word(last(w).state.agents.ag1), last(w).state.agent_asks]).toEqual(['busy', undefined])
+})
+
 test('ask: a subagent\'s ask is sent under its key, and cleared by each event that moves it or ends it', async ($, on) => {
   const w = wire(on)
   await start($)
   const clears: [string, () => Promise<unknown>][] = [
-    ['PostToolUse', () => tool($, { agent_id: 'ag1' })],
-    ['PostToolUseFailure', () => toolFail($, { agent_id: 'ag1' })],
+    ['PostToolUse', () => tool($, { agent_id: 'ag1', tool_name: 'AskUserQuestion' })],
+    ['PostToolUseFailure', () => toolFail($, { agent_id: 'ag1', tool_name: 'AskUserQuestion' })],
     ['SubagentStart', () => subStart($, 'ag1')],
     ['SubagentStop', () => subStop($, 'ag1')],
     ['turn.complete', () => turn($, { agentId: 'ag1' })],
@@ -3147,6 +3198,31 @@ for (const entry of ['claude-desktop', 'sdk-cli'])
     expect(posts(w).some(s => s.body.state?.ask?.kind === 'question')).toBe(true)
     for (const s of posts(w)) expect(s.body.state?.ask?.id).toBeUndefined()
   })
+
+test('answer: a Bash call sent before the question in the same reply, ending while it waits, keeps the ask and its id on the sends, and the phone\'s pick still answers it', async ($, on) => {
+  const app = macApp()
+  const w = wire(on, { home: CLI, fetch: e => app.fetch(e) })
+  await ready($, w)
+  const p = twoPerm($)
+  await w.clock.settle()
+  const id = app.open()
+  expect(id).not.toBe('')
+  expect(app.parked()).toBe(1)
+  await tool($, { tool_name: 'Bash' })
+  await w.clock.settle()
+  const before = posts(w).length
+  await w.clock.advance(10_000)
+  await w.clock.settle()
+  // the heartbeat after it still carries the question with its id: the app keeps the GET held, never answers it gone
+  expect(posts(w).length).toBeGreaterThan(before)
+  const lastPost = posts(w)[posts(w).length - 1]!.body
+  expect([word(lastPost.state.main), lastPost.state.ask?.id]).toEqual(['waiting', id])
+  expect([app.open(), app.gone, app.parked()]).toEqual([id, 0, 1])
+  app.answer(pickReply([[0], [1]]))
+  const r: any = await p
+  expect(r.decision.updatedInput.answers).toEqual({ 'Which letter?': 'A', 'Which colours?': 'Green' })
+  await w.clock.settle()
+})
 
 test('answer: an empty label or question text gets no id and no wait', async ($, on) => {
   const w = wire(on, { home: CLI, fetch: e => (isGet(e) ? pickReply([[0]]) : ASK3) })
@@ -5128,7 +5204,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.22.1","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.22.2","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5243,7 +5319,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.22.1')
+  expect(b.mod).toBe('1.22.2')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -5896,7 +5972,7 @@ test('hook: a question or a permission main waits at gives no step; the step com
   expect(word(b.state.main)).toBe('waiting')
   expect(b.state.step).toBeUndefined()
   await closes($, 'q1')
-  await tool($, { tool_use_id: 'q1' })
+  await tool($, { tool_use_id: 'q1', tool_name: 'AskUserQuestion' })
   b = await body($, w)
   expect(stepOfBody(b)).toMatchObject({ k: 'model' })
 })
@@ -7493,7 +7569,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.22.1', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.22.2', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7801,7 +7877,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.22.1')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.22.2')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -7916,7 +7992,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.22.1')
+  expect(cmdPost(w).mod).toBe('1.22.2')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -7933,7 +8009,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.22.1')
+  expect(b.mod).toBe('1.22.2')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })

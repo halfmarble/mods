@@ -563,6 +563,10 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## Changes
 
+- **1.22.2**: a fix. When Claude sends a tool call and a question in the same reply, the tool call can end while the
+  question is on screen; it no longer turns the session busy. The session stays at ask (waiting for your answer), and the
+  question can still be answered from your iPhone. Only the question's own answer, or the turn's end, moves it on; a
+  permission prompt works as before. Nothing else changes.
 - **1.22.1**: two fixes. When the mod feeds more than one devTopBars and waits for an answer from your iPhone, one that
   refuses or fails no longer ends the waiting: that app is no longer asked, and the others still are. And a bundle ID
   in `extraBundleIds` takes a dot only between two other characters, so an ID such as `com..example` or `.example` is

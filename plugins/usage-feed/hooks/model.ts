@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.22.1'
+export const MOD_VERSION = '1.22.2'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -1134,6 +1134,17 @@ export const versionAtLeast = (version: unknown, min: string = CC_MIN_ANSWER_VER
 
 // The key an ask is kept under: '' for the main thread (agentKey never gives ''), else the agent's key
 export const askKey = (agentId: string | undefined): string => (agentId === undefined || agentId === '' ? '' : agentKey(agentId))
+
+// Whether a tool call's end leaves a thread at its question: the thread waits, its ask is a question, and the call that
+// ended is not the question's own (AskUserQuestion). A call sent in the same reply before the question runs beside the
+// dialog and can end after it is up (measured on Claude Code 2.1.353: a Bash call's PostToolUse came 1.7 s and 4.0 s
+// after the question's PermissionRequest); only the question's own end, or the turn's, moves the word on (an Escape at
+// the question raised no tool event, measured, and ends the turn). A permission's ask is left as it was: a "No" with
+// words lets the turn go on with other tools, whose ends must move the word on.
+export const keepsQuestion = (snap: UsageFeedSnap, asks: ReadonlyMap<string, Ask>, agentId: string | undefined, toolName: unknown): boolean =>
+  toolName !== 'AskUserQuestion' &&
+  asks.get(askKey(agentId))?.kind === 'question' &&
+  wordOf(agentId === undefined || agentId === '' ? snap.main : snap.agents[agentKey(agentId)]) === 'waiting'
 
 // Forget, in place, every ask whose agent no longer waits in this snapshot: an ask is cleared by whatever moves its
 // agent's word away from waiting, or removes the agent

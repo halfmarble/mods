@@ -128,6 +128,7 @@ import {
   progressOf,
   promptArgs,
   pruneAsks,
+  keepsQuestion,
   queuedMark,
   removeLoop,
   selectScript,
@@ -178,6 +179,12 @@ const effortStep = (e: unknown): Step => snap => {
 const wordStep = (agentId: string | undefined, word: Word | null): Step => (snap, nowS) => applyWord(snap, agentId, word, nowS)
 
 const handoffStep = (flag: boolean): Step => snap => applyHandoff(snap, flag)
+
+// The busy word of a tool call's end (classic.PostToolUse, classic.PostToolUseFailure), with the handoff's note of it, unless
+// the thread waits at a question and the call is another than the question's own (keepsQuestion): then nothing changes, and
+// the question and its id stay on the sends
+const toolWordStep = (ctx: Ctx, agentId: string | undefined, toolName: unknown): Step => (snap, nowS) =>
+  keepsQuestion(snap, ctx.asks, agentId, toolName) ? null : steps(handWordStep(ctx, agentId, 'busy'), wordStep(agentId, 'busy'))(snap, nowS)
 
 const backgroundStep = (flag: boolean): Step => snap => applyBackground(snap, flag)
 
@@ -1309,7 +1316,7 @@ export const register: Register = (on, options) => {
     } catch {
       // as observe
     }
-    await observe($, ctx, steps(effortStep(e), handWordStep(ctx, agentOf(e), 'busy'), wordStep(agentOf(e), 'busy')))
+    await observe($, ctx, steps(effortStep(e), toolWordStep(ctx, agentOf(e), e.tool_name)))
     return next(e)
 
   }).catch((_, e, next) => next(e))
@@ -1320,7 +1327,7 @@ export const register: Register = (on, options) => {
     } catch {
       // as observe
     }
-    await observe($, ctx, steps(handWordStep(ctx, agentOf(e), 'busy'), wordStep(agentOf(e), 'busy')))
+    await observe($, ctx, toolWordStep(ctx, agentOf(e), e.tool_name))
     return next(e)
 
   }).catch((_, e, next) => next(e))
