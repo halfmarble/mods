@@ -28,10 +28,6 @@ import {
   TABS_SCRIPT,
   TABS_SLOW_MS,
   TTY_READ_TIMEOUT_MS,
-  CPU_READ_TIMEOUT_MS,
-  CPU_SCRIPT,
-  parseCpuLine,
-  type Cpu,
   TTY_SCRIPT,
   UPDATE_MARKETPLACE_ARGV,
   UPDATE_PLUGIN_ARGV,
@@ -180,8 +176,7 @@ type Answering = { id: string; stopped: boolean; polled: Set<string>; kind: 'que
 // tasks: it said {"tasks":1} or more, so it takes state.tasks, the session's task table
 // hand: it said {"hand":1} or more, so it takes state.hid and may answer a wait with a handoff
 // cmds: it said {"cmds":1} or more, so it takes state.cid, state.cdone and state.cflags and may answer a wait with a command
-// cpu: it said {"cpu":1} or more, so it takes state.cpu, and the mod reads the session's CPU time
-type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; tasks?: boolean; hand?: boolean; cmds?: boolean; cpu?: boolean }
+type Result = { status?: number; error?: string; ask?: boolean; wait?: boolean; update?: string; asks?: boolean; answers?: boolean; permits?: boolean; steps?: boolean; tasks?: boolean; hand?: boolean; cmds?: boolean }
 
 const agentOf = (e: unknown): string | undefined => {
   const a = (e as { agent_id?: unknown }).agent_id
@@ -313,13 +308,7 @@ type Ctx = {
   // tasks: the apps whose latest 200 reply said {"tasks":1} or more: only they get state.tasks
   // hands: the apps whose latest 200 reply said {"hand":1} or more: only they get state.hid
   // cmds: the apps whose latest 200 reply said {"cmds":1} or more: only they get state.cid, state.cdone and state.cflags
-  // cpus: the apps whose latest 200 reply said {"cpu":1} or more: only they get state.cpu, and while the set is empty the mod runs no perl
-  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; tasks: Set<string>; hands: Set<string>; cmds: Set<string>; cpus: Set<string>; failedAt: Map<string, number> }
-  // The latest CPU reading (null: none, or the last read failed) and when a read was last tried (ms, null: none yet), so that
-  // at most one read is made per HEARTBEAT_MS and the sends between reuse it. Module memory only, never in $.state.
-  cpu: { cpu: Cpu | null; triedAt: number | null }
-  // How many session.end events were seen: a send that waited for the CPU reading over one is dropped
-  ends: number
+  wire: { full: Set<string>; answers: Set<string>; permits: Set<string>; steps: Set<string>; tasks: Set<string>; hands: Set<string>; cmds: Set<string>; failedAt: Map<string, number> }
   // The update devTopBars asks for: one run at a time, each token once, the outcome kept for every later message
   update: { busy: boolean; done: Set<string>; result: UpdateResult | null }
   // A click on this session's row in devTopBars' panel: its tty (a promise, started on the first send that needs it; null
@@ -460,7 +449,6 @@ const post = async ($: EngineInterface, home: string, bundleId: string, text: st
             ...(reply?.tasks === true ? { tasks: true } : {}),
             ...(reply?.hand === true ? { hand: true } : {}),
             ...(reply?.cmds === true ? { cmds: true } : {}),
-            ...(reply?.cpu === true ? { cpu: true } : {}),
             ...(reply?.update != null ? { update: reply.update } : {}),
           }
         },
@@ -506,19 +494,6 @@ const readTty = async ($: EngineInterface): Promise<string | null> => {
   try {
     const res = await $.process.run(TTY_SCRIPT, { timeoutMs: TTY_READ_TIMEOUT_MS })
     return res.exitCode === 0 ? parseTtyLine(res.stdout) : null
-  } catch {
-    return null
-  }
-}
-
-// The session's CPU time (CPU_SCRIPT, whose perl is a child of the claude process), read at most once per HEARTBEAT_MS by
-// sendUpdate. $.process.run is called as a method, as in readTty. A failed run, a timeout, a non-zero exit or a line that is not
-// three positive integers gives null: no cpu in the update, never 0. at: the wall time of the reading, in ms.
-const readCpu = async ($: EngineInterface): Promise<Cpu | null> => {
-  try {
-    const res = await $.process.run(['/usr/bin/perl', '-e', CPU_SCRIPT], { timeoutMs: CPU_READ_TIMEOUT_MS })
-    const line = res.exitCode === 0 ? parseCpuLine(res.stdout) : null
-    return line === null ? null : { pid: line.pid, ns: line.ns, at: await $.clock.now() }
   } catch {
     return null
   }
@@ -877,33 +852,32 @@ const wireKindOf = (ctx: Ctx, id: string): WireKind => {
 }
 
 // Each app gets the text for its own wire: textFor is called at most once per wire and per answer of whether the app asks for
-// the step, of whether it takes the task table, of whether it takes the handoff's id, of whether it takes commands and of whether
-// it takes the CPU reading, so at most one hundred and twenty-eight texts are built.
+// the step, of whether it takes the task table, of whether it takes the handoff's id and of whether it takes commands, so at
+// most sixty-four texts are built.
 // kinds: each candidate's wire, when the caller has read them already (sendUpdate, which notes what it sent in full)
 const sendAll = async (
   $: EngineInterface,
   ctx: Ctx,
-  textFor: (kind: WireKind, steps: boolean, hand: boolean, cmds: boolean, tasks: boolean, cpu: boolean) => string,
+  textFor: (kind: WireKind, steps: boolean, hand: boolean, cmds: boolean, tasks: boolean) => string,
   kinds: WireKind[] = ctx.candidates.map(id => wireKindOf(ctx, id)),
   steps: boolean[] = ctx.candidates.map(id => ctx.wire.steps.has(id)),
   hands: boolean[] = ctx.candidates.map(id => ctx.wire.hands.has(id)),
   cmds: boolean[] = ctx.candidates.map(id => ctx.wire.cmds.has(id)),
   tasks: boolean[] = ctx.candidates.map(id => ctx.wire.tasks.has(id)),
-  cpus: boolean[] = ctx.candidates.map(id => ctx.wire.cpus.has(id)),
 ): Promise<Result[]> => {
   const home = await $.env.get('HOME')
   if (typeof home !== 'string' || home === '') return []
   const texts = new Map<string, string>()
-  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean, withCpu: boolean): string => {
-    const key = `${kind}:${withSteps}:${withHand}:${withCmds}:${withTasks}:${withCpu}`
+  const textOf = (kind: WireKind, withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean): string => {
+    const key = `${kind}:${withSteps}:${withHand}:${withCmds}:${withTasks}`
     let t = texts.get(key)
     if (t === undefined) {
-      t = textFor(kind, withSteps, withHand, withCmds, withTasks, withCpu)
+      t = textFor(kind, withSteps, withHand, withCmds, withTasks)
       texts.set(key, t)
     }
     return t
   }
-  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true, cmds[i] === true, tasks[i] === true, cpus[i] === true))))
+  return Promise.all(ctx.candidates.map((id, i) => post($, home, id, textOf(kinds[i] ?? 'legacy', steps[i] === true, hands[i] === true, cmds[i] === true, tasks[i] === true))))
 }
 
 // What each app's reply to a send says about its wire: full only after a 200 that said {"asks":2} or more, answers only
@@ -929,9 +903,6 @@ const learnWire = (ctx: Ctx, results: Result[], sentFull: boolean[], nowMs: numb
     // The task table is sent only to an app whose reply says it takes it
     if (r.status === 200 && r.tasks === true) ctx.wire.tasks.add(id)
     else ctx.wire.tasks.delete(id)
-    // The CPU reading is read and sent only while an app's reply says it takes it
-    if (r.status === 200 && r.cpu === true) ctx.wire.cpus.add(id)
-    else ctx.wire.cpus.delete(id)
     // The handoff's id is sent only to an app whose reply says it takes it
     if (r.status === 200 && r.hand === true) ctx.wire.hands.add(id)
     else ctx.wire.hands.delete(id)
@@ -1142,16 +1113,6 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   // from the check to the body, so that no replacement slips in between. Whatever replaces it (a turn's start or end, a question,
   // a clear, a tap) leaves none, and the send that follows makes the next.
   const cmdTty = ctx.wire.cmds.size > 0 && (await (ctx.wait.tty ??= readTty($))) !== null
-  // The session's CPU time, for the apps whose reply said "cpu": read at most once per HEARTBEAT_MS, the reading reused by the
-  // sends between, and none (no perl run) while no app says it; a failed read leaves it out. The time of the last try stays when
-  // no app asks (a failed send empties the set), so that the next one to ask starts no read sooner; a clock set back reads again
-  if (ctx.wire.cpus.size > 0 && (ctx.cpu.triedAt === null || nowMs < ctx.cpu.triedAt || nowMs - ctx.cpu.triedAt >= HEARTBEAT_MS)) {
-    const ends = ctx.ends
-    ctx.cpu = { cpu: await readCpu($), triedAt: nowMs }
-    // The session ended or was cleared meanwhile: its end is sent, and nothing of it goes after that
-    if (ctx.ends !== ends) return
-  }
-  const cpuNow = ctx.cpu.cpu
   // The asks as they stand now (the awaits above let a question open), read from the latest snapshot
   const asksNow = asksToSend(ctx.asks, ctx.snap ?? snap, nowS)
   const cmdOffered =
@@ -1167,8 +1128,8 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const tabs = ctx.reader.asked ? ctx.reader.tabs : null
   const built = new Map<string, Update>()
   const tasksOut = ctx.pp.tasks === null ? null : { text: ctx.pp.tasks.text, at: Math.floor(ctx.pp.tasks.at / 1000) }
-  const buildFor = (withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean, withCpu: boolean): Update => {
-    const key = `${withSteps}:${withHand}:${withCmds}:${withTasks}:${withCpu}`
+  const buildFor = (withSteps: boolean, withHand: boolean, withCmds: boolean, withTasks: boolean): Update => {
+    const key = `${withSteps}:${withHand}:${withCmds}:${withTasks}`
     let u = built.get(key)
     if (u === undefined) {
       u = buildUpdate(snap, interactive, record, nowS, READS_TABS, tabs, ctx.update.result, {
@@ -1182,7 +1143,6 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
         // shows its hint on false, so a session that has had one, or that cannot be given the command, sends none
         ...(withTasks && ctx.tasksCmd && !tasksHad ? { tasksOn: snap.tasksPrompt === true } : {}),
         ...(withTasks && tasksOut !== null && tasksOut.at > 0 ? { tasks: tasksOut } : {}),
-        ...(withCpu && cpuNow !== null ? { cpu: cpuNow } : {}),
       })
       built.set(key, u)
     }
@@ -1195,8 +1155,8 @@ const sendUpdate = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
   const results = await sendAll(
     $,
     ctx,
-    (kind, withSteps, withHand, withCmds, withTasks, withCpu) => {
-      const t = updateText(buildFor(withSteps, withHand, withCmds, withTasks, withCpu), kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
+    (kind, withSteps, withHand, withCmds, withTasks) => {
+      const t = updateText(buildFor(withSteps, withHand, withCmds, withTasks), kind === 'permits' ? WIRE_PERMITS : kind === 'answers' ? WIRE_ANSWERS : kind === 'full' ? WIRE_FULL : WIRE_LEGACY)
       dropped = dropped || t.droppedTabs
       return t.text
     },
@@ -1296,9 +1256,7 @@ export const register: Register = (on, options) => {
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },
     focus: { engine: 'unknown', start: null, begun: false, apple: false },
-    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), tasks: new Set(), hands: new Set(), cmds: new Set(), cpus: new Set(), failedAt: new Map() },
-    cpu: { cpu: null, triedAt: null },
-    ends: 0,
+    wire: { full: new Set(), answers: new Set(), permits: new Set(), steps: new Set(), tasks: new Set(), hands: new Set(), cmds: new Set(), failedAt: new Map() },
     monitorIds: new Set(),
     asks: new Map(),
     run: null,
@@ -1764,7 +1722,6 @@ export const register: Register = (on, options) => {
     }
     try {
       const clearing = e.reason === 'clear' || e.reason === 'resume'
-      ctx.ends += 1
       ctx.pending = false
       if (!clearing) {
         ctx.closed = true

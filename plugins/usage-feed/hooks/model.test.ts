@@ -30,6 +30,7 @@ import {
   ASK_QUESTIONS_MAX,
   BODY_MAX_BYTES_FULL,
   BODY_MAX_BYTES_LEGACY,
+  HEARTBEAT_MS,
   MOD_VERSION,
   WIRE_FULL,
   WIRE_LEGACY,
@@ -97,10 +98,6 @@ import {
   startAfterGet,
   parseFrontLine,
   parseTtyLine,
-  parseCpuLine,
-  CPU_SCRIPT,
-  CPU_READ_TIMEOUT_MS,
-  HEARTBEAT_MS,
   parseWaitReply,
   selectScript,
   parseUpdateJson,
@@ -408,7 +405,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.25.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.26.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -424,7 +421,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.25.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.26.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1148,7 +1145,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.25.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.26.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2224,7 +2221,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.25.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.26.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2265,7 +2262,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.25.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.26.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -5217,7 +5214,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.25.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.26.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5332,7 +5329,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.25.0')
+  expect(b.mod).toBe('1.26.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -7582,7 +7579,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.25.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.26.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7890,7 +7887,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.25.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.26.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -8011,7 +8008,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.25.0')
+  expect(cmdPost(w).mod).toBe('1.26.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -8028,7 +8025,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.25.0')
+  expect(b.mod).toBe('1.26.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -9918,229 +9915,15 @@ test('paused hook: nothing of the reply is stored, sent or logged', async ($, on
   expect(all).not.toContain('SECRET-ROW')
 })
 
-// ---------------------------------------------------------------- the session's CPU reading
+// ---------------------------------------------------------------- no CPU reading (1.26.0 took it out)
 
-const CPU_REPLY = { value: { status: 200, ok: true, text: '{"cpu":1}' } }
-const cpuRuns = (w: ReturnType<typeof wire>) => w.runs.filter(r => r.argv?.[0] === '/usr/bin/perl')
-const CPU_LINE = '4242 3 4843748875\n'
-
-test('parseCpuLine: a good line gives the pid and the ns; a bad line gives null', () => {
-  expect(parseCpuLine(CPU_LINE)).toEqual({ pid: 4242, ns: 4843748875 })
-  expect(parseCpuLine('4242 3 4843748875')).toEqual({ pid: 4242, ns: 4843748875 })
-  for (const bad of ['', '\n', '4242 3\n', '4242 3 0\n', '0 3 5\n', '4242 0 5\n', '4242 3 -5\n', '4242 3 1.5\n', '4242 3 x\n', '4242 3 5 6\n', 'err 4242 3 5\n', '4242 3 99999999999999999\n'])
-    expect(parseCpuLine(bad)).toBe(null)
-  expect(parseCpuLine(undefined)).toBe(null)
-  expect(parseCpuLine(7)).toBe(null)
-})
-
-test('CPU_SCRIPT: reads its parent as the root and the tree through the proc_info call', () => {
-  expect(CPU_SCRIPT).toContain('getppid()')
-  expect(CPU_SCRIPT).toContain('syscall(336, 9, $p+0, 4, 0, $buf, 0)')
-  expect(CPU_SCRIPT).toContain('hw.tbfrequency')
-})
-
-test('parseReply: "cpu":1 is read as tasks is, any other value is not', () => {
-  expect(parseReply('{"steps":1,"cpu":1}')).toEqual({ tabs: false, wait: false, update: null, asks: false, answers: false, permits: false, steps: true, cpu: true })
-  for (const bad of ['{}', '{"cpu":0}', '{"cpu":true}', '{"cpu":"1"}', '{"cpu":1.5}', '{"cpu":null}']) expect('cpu' in parseReply(bad)).toBe(false)
-})
-
-test('hook: an app that said "cpu":1 gets state.cpu from the next update; the perl run is a method call of $.process.run', async ($, on) => {
-  const w = wire(on, { fetch: () => CPU_REPLY, run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(CPU_LINE) : runOk('')) })
-  await start($)
-  await w.clock.settle()
-  // the first send learns the word from the reply, so it carries none and runs no perl
-  expect(w.sent.length).toBeGreaterThan(0)
-  expect('cpu' in w.sent[0]!.body.state).toBe(false)
-  expect(cpuRuns(w).length).toBe(0)
-  const b = await body($, w)
-  expect(b.state.cpu).toEqual({ pid: 4242, ns: 4843748875, at: NOW })
-  expect(cpuRuns(w).length).toBeGreaterThan(0)
-  expect(cpuRuns(w)[0].argv).toEqual(['/usr/bin/perl', '-e', CPU_SCRIPT])
-  expect(cpuRuns(w)[0].init.timeoutMs).toBe(CPU_READ_TIMEOUT_MS)
-})
-
-test('hook: the reading is made once per 10 s and reused by the sends between', async ($, on) => {
-  let ns = 1000
-  const w = wire(on, { fetch: () => CPU_REPLY, run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(`4242 3 ${(ns += 1000)}\n`) : runOk('')) })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  const first = await body($, w)
-  const n1 = cpuRuns(w).length
-  expect(first.state.cpu.ns).toBe(ns)
-  // sends within the 10 s carry the same reading and run no perl
-  await w.clock.advance(3000)
-  const second = await body($, w)
-  await w.clock.advance(3000)
-  const third = await body($, w)
-  expect(cpuRuns(w).length).toBe(n1)
-  expect(second.state.cpu).toEqual(first.state.cpu)
-  expect(third.state.cpu).toEqual(first.state.cpu)
-  // 10 s after the reading, the next send reads again
-  await w.clock.advance(HEARTBEAT_MS)
-  const fourth = await body($, w)
-  expect(cpuRuns(w).length).toBeGreaterThan(n1)
-  expect(fourth.state.cpu.ns).toBe(ns)
-  expect(fourth.state.cpu.ns).toBeGreaterThan(first.state.cpu.ns)
-})
-
-test('hook: a failed read, a non-zero exit, a refusal and a bad line leave cpu out, never 0; a later good read brings it back', async ($, on) => {
-  let mode: 'bad' | 'exit' | 'deny' | 'good' = 'bad'
-  const w = wire(on, {
-    fetch: () => CPU_REPLY,
-    run: e => {
-      if (e.argv[0] !== '/usr/bin/perl') return runOk('')
-      if (mode === 'deny') return { deny: 'process.run timed out after 1000 ms' }
-      if (mode === 'exit') return { value: { exitCode: 1, stdout: CPU_LINE, stderr: 'x', isStdoutTruncated: false, isStderrTruncated: false } }
-      return runOk(mode === 'bad' ? 'garbage\n' : CPU_LINE)
-    },
-  })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  for (const m of ['bad', 'exit', 'deny'] as const) {
-    mode = m
-    await w.clock.advance(HEARTBEAT_MS)
-    const b = await body($, w)
-    expect('cpu' in b.state).toBe(false)
-  }
-  mode = 'good'
-  await w.clock.advance(HEARTBEAT_MS)
-  expect((await body($, w)).state.cpu.ns).toBe(4843748875)
-  // a failure after a good reading drops it too
-  mode = 'bad'
-  await w.clock.advance(HEARTBEAT_MS)
-  expect('cpu' in (await body($, w)).state).toBe(false)
-})
-
-test('hook: an app that did not say "cpu" gets no cpu and the mod runs no perl', async ($, on) => {
-  const w = asking(on)
+test('hook: an app that still says "cpu":1 (devTopBars built for 1.25.0) is sent no state.cpu, and the mod runs no perl', async ($, on) => {
+  const w = wire(on, { fetch: () => ({ value: { status: 200, ok: true, text: '{"steps":1,"cpu":1}' } }), run: () => runOk('4242 3 4843748875\n') })
   await start($)
   await w.clock.settle()
   await body($, w)
   await w.clock.advance(HEARTBEAT_MS)
   expect('cpu' in (await body($, w)).state).toBe(false)
-  await w.clock.advance(HEARTBEAT_MS)
-  await body($, w)
-  expect(cpuRuns(w).length).toBe(0)
-})
-
-test('hook: an update carries cpu and the end that follows it does not', async ($, on) => {
-  const w = wire(on, { fetch: () => CPU_REPLY, run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(CPU_LINE) : runOk('')) })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  expect((await body($, w)).state.cpu.pid).toBe(4242)
-  const runsBefore = cpuRuns(w).length
-  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sess-1', resume: { id: 'sess-1' } })
-  await w.clock.settle()
-  const end = last(w)
-  expect(end.kind).toBe('end')
-  expect(JSON.stringify(end)).not.toContain('cpu')
-  expect(cpuRuns(w).length).toBe(runsBefore)
-})
-
-test('hook: when the app stops saying "cpu", the reading is dropped and no perl runs', async ($, on) => {
-  let says = true
-  const w = wire(on, { fetch: () => (says ? CPU_REPLY : ok), run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(CPU_LINE) : runOk('')) })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  expect((await body($, w)).state.cpu.pid).toBe(4242)
-  says = false
-  await w.clock.advance(HEARTBEAT_MS)
-  await body($, w)
-  const n = cpuRuns(w).length
-  await w.clock.advance(HEARTBEAT_MS)
-  const b = await body($, w)
-  expect('cpu' in b.state).toBe(false)
-  expect(cpuRuns(w).length).toBe(n)
-})
-
-test('hook: with two apps, only the one that said "cpu" gets state.cpu', { options: { extraBundleIds: 'com.a.b' } }, async ($, on) => {
-  const w = wire(on, {
-    fetch: e => (String(e.init?.socketPath).includes('com.a.b') ? STEPS_REPLY : { value: { status: 200, ok: true, text: '{"steps":1,"cpu":1}' } }),
-    run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(CPU_LINE) : runOk('')),
-  })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  const posts = (who: string) => w.sent.filter(s => String(s.init.url).endsWith('/v1/session') && String(s.path).includes(who))
-  const a = posts('com.halfmarblellc.upmonitor').pop()!.body
-  const b = posts('com.a.b').pop()!.body
-  expect(a.state.cpu.pid).toBe(4242)
-  expect('cpu' in b.state).toBe(false)
-  const { cpu: _c, ...stateA } = a.state
-  expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
-})
-
-test('hook: a failed read is not tried again before 10 s have passed', async ($, on) => {
-  const w = wire(on, { fetch: () => CPU_REPLY, run: e => (e.argv[0] === '/usr/bin/perl' ? runOk('garbage\n') : runOk('')) })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  await body($, w)
-  const n = cpuRuns(w).length
-  expect(n).toBeGreaterThan(0)
-  await w.clock.advance(3000)
-  await body($, w)
-  await w.clock.advance(3000)
-  await body($, w)
-  expect(cpuRuns(w).length).toBe(n)
-})
-
-test('hook: sends that fail in between do not bring the next reading forward', async ($, on) => {
-  let sends = 0
-  const w = wire(on, {
-    fetch: () => (++sends % 3 === 0 ? { value: { status: 500, ok: false, text: '' } } : CPU_REPLY),
-    run: e => (e.argv[0] === '/usr/bin/perl' ? runOk(CPU_LINE) : runOk('')),
-  })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  await w.clock.advance(HEARTBEAT_MS)
-  await body($, w)
-  const n = cpuRuns(w).length
-  const before = sends
-  for (let i = 0; i < 6; i += 1) {
-    await w.clock.advance(1000)
-    await body($, w)
-  }
-  expect(sends - before).toBeGreaterThan(5)
-  expect(cpuRuns(w).length - n).toBeLessThan(2)
-})
-
-test('hook: a clear while the reading runs: nothing of the ended session is sent after its end', async ($, on) => {
-  const held: { release: null | (() => void) } = { release: null }
-  let hold = false
-  const w = wire(on, {
-    fetch: () => CPU_REPLY,
-    run: e => {
-      if (e.argv[0] !== '/usr/bin/perl') return runOk('')
-      if (!hold) return runOk(CPU_LINE)
-      return new Promise(resolve => (held.release = () => resolve(runOk(CPU_LINE))))
-    },
-  })
-  await start($)
-  await w.clock.settle()
-  await body($, w)
-  hold = true
-  await w.clock.advance(HEARTBEAT_MS)
-  expect(held.release).not.toBe(null)
-  await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: { id: 'sess-1' } })
-  const at = w.sent.map(s => s.body?.kind).lastIndexOf('end')
-  expect(at).toBeGreaterThan(-1)
-  w.sessionId = 'sess-2'
-  hold = false
-  held.release!()
-  await w.clock.settle()
-  expect(JSON.stringify(w.sent.slice(at + 1))).not.toContain('sess-1')
-  // and the new session is sent at the next heartbeat
-  await w.clock.advance(HEARTBEAT_MS)
-  expect(JSON.stringify(last(w))).toContain('sess-2')
+  expect(w.sent.every((s: any) => !('cpu' in (s.body.state ?? {})))).toBe(true)
+  expect(w.runs.filter(r => r.argv?.[0] === '/usr/bin/perl').length).toBe(0)
 })

@@ -42,7 +42,7 @@ Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own fo
 (`~/Library/Containers/com.halfmarblellc.upmonitor/Data/m.sock`; the bundle ID keeps the app's earlier name).
 It sends only to the app on this Mac and writes nothing to disk itself. If you turn on the app's switch to send sessions to
 your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
-(Terminal or the desktop app), its Terminal tab position and whether its tab is the one in front, its context, cost, duration and prompt-cache figures, the share of your Mac's CPU and GPU it uses and your Mac's number of cores, your
+(Terminal or the desktop app), its Terminal tab position and whether its tab is the one in front, its context, cost, duration and prompt-cache figures, your
 usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), to your own iCloud.
 When devTopBars is not running the mod's attempt is
 refused at once and costs next to nothing.
@@ -116,7 +116,7 @@ It sends no prompt text, no transcript and no file contents; the one piece of a 
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for three things only, whether it gives a new session's prompt, whether it says to type `/clear` and then `go`, and, since 1.24.0, whether its last task table has a row still open ("Paused", below), and keeps only the yes or no of each (for the table also that there is none), nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). While an app asks for it (`"cpu":1`), it also reads the CPU time of the session's process and of the processes below it, at most every 10 seconds, and sends their total with the process's id and the time it was read ("The session's CPU time", since 1.25.0). When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for three things only, whether it gives a new session's prompt, whether it says to type `/clear` and then `go`, and, since 1.24.0, whether its last task table has a row still open ("Paused", below), and keeps only the yes or no of each (for the table also that there is none), nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -410,8 +410,8 @@ the mod only observes: it passes every event on as it received it and never answ
 The one other exception is the block that `/usage-feed-tasks on` adds to the system prompt ("The task table", below).
 It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clock`, `$.state`, `$.env`,
 `$.command.register` for `/usage-feed-tasks`, `$.prompt.submit` for the handoff's `go` and for a command's prompt, `$.turn.abort` and `$.command.run` for a command,
-and, for the tab titles, the update, the click, the tab in front, the handoff's and the commands' Terminal checks
-above and the session's CPU time below, `$.process.run`, and, since 1.16.0, `$.ui.log` for the one debug line about a refused command ("Commands from your
+and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
+above, `$.process.run`, and, since 1.16.0, `$.ui.log` for the one debug line about a refused command ("Commands from your
 iPhone" above). It also listens to the prompts and slash commands of the session, reading only a prompt's or a
 slash command's origin kind (to end a hold when you type, since 1.24.0 to tell whether a turn is yours, for "Paused" below, and, since 1.15.0, to start the time spent at a slash command
 you type that runs a turn), whether a prompt entered (since 1.15.0; never the reason Claude Code gives when it did not),
@@ -511,8 +511,8 @@ answers are `{"allow":true}` and `{"allow":false}`.
 
 ## The task table
 
-- **The key**: an app whose reply to an update says `"tasks":1` (after `"steps":1`) is sent `state.tasks`,
-  `{"text": "<Markdown>", "at": <epoch seconds>}`, in every update while the session has one. `text` is the bold
+- **The key**: an app whose reply to an update says `"tasks":1` (after `"steps":1`) is sent `state.tasks`, last in
+  `state`: `{"text": "<Markdown>", "at": <epoch seconds>}`, in every update while the session has one. `text` is the bold
   Progress line (its `**` marks kept) if one stands within 12 lines above the table, the header, the separator and the
   rows, joined by `\n`: at most 40 body rows (past that, rows 1-39 and a row `| … | <n> more rows | | |`) and 4,000
   UTF-16 units, whole rows dropped from the end. A `\r` is removed, a tab becomes a space, and every other control or
@@ -584,30 +584,12 @@ earlier turn's background work still runs shows paused, not that work; a prompt 
 runs leaves the session busy until its next turn; and a hook slow enough to drop a prompt only after the turn it was
 typed in has ended, or after your next prompt entered, can leave paused wrong until your next prompt.
 
-## The session's CPU time
-
-- **The key** (since 1.25.0): an app whose reply to an update says `"cpu":1` is sent `state.cpu`,
-  `{"pid": <pid>, "ns": <ns>, "at": <ms>}`, in every update after the one whose reply asked, for as long as it asks. `pid`
-  is the Claude Code process; `ns` is the CPU time, user and system, in nanoseconds, of that process and of every process
-  below it still running, each with the time of its children that have already ended; `at` is when it was read, in
-  milliseconds since 1970. The app works out the session's share of the Mac from two readings. devTopBars asks only while
-  its switch "Send sessions to your iPhone" is on.
-- **How it is read**: at most once every 10 seconds, the mod runs `/usr/bin/perl` (1 second limit; the update waits for it, usually about 20 ms) with a short script
-  that lists the processes with `/bin/ps -A -o pid=,ppid=`, reads `hw.tbfrequency` with `/usr/sbin/sysctl`, and asks the
-  kernel for the resource usage of Claude Code's process and of each one below it (the `proc_info` call behind `proc_pid_rusage`). The sends in between reuse
-  the last reading. It reads nothing else of those processes: no names, no command lines. One reading takes about 17 ms
-  of CPU (measured, 40 readings).
-- **When it is left out**: while no app asks, the mod runs no perl at all. A run that fails, takes over its limit or
-  prints anything but three positive numbers (or a total of 1,000,000 seconds of CPU time or more) leaves `cpu` out of every update until the next run, at least 10 seconds later;
-  it is never sent as 0. The message a session's end sends
-  never carries it. The time of a process that has left the session's tree (`nohup`, a double fork) is not counted. That
-  of another user's process (`sudo`) is not counted while it runs, and is added all at once when it ends.
-
 ## Changes
 
-- **1.25.0**: an app that asks for it (`"cpu":1`) is sent the session's CPU time, `state.cpu` ("The session's CPU
-  time"), read with `/usr/bin/perl` at most every 10 seconds; devTopSessions shows it as the session's share of the Mac.
-  While no app asks, nothing is read, and nothing else changes.
+- **1.26.0**: the CPU time that 1.25.0 added is gone. The mod no longer reads it and sends no `state.cpu`, also to an app
+  that still asks for it (`"cpu":1`). Nothing else changes.
+- **1.25.0**: an app that asked for it (`"cpu":1`) was sent the session's CPU time, `state.cpu`, read with `/usr/bin/perl`
+  at most every 10 seconds. Removed in 1.26.0.
 - **1.24.0**: a session that stopped before your request was done says so (`paused`, "Paused" above). A session also
   turns busy when a prompt you typed during its last turn starts a turn of its own; until now it showed the state
   before it until its first tool call ended.
