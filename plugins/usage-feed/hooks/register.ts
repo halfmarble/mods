@@ -43,6 +43,7 @@ import {
   type Focus,
   type Guard,
   type Hand,
+  type Pause,
   type Permit,
   type Progress,
   type Row,
@@ -57,6 +58,20 @@ import {
   applyBackground,
   applyHandoff,
   applyWord,
+  undoPrompt,
+  turnNotHis,
+  stopStandsAfter,
+  pausedAtStop,
+  pausedAtNoStop,
+  ownPrompt,
+  openRowsOf,
+  notePauseWord,
+  notePauseTurn,
+  markPrompt,
+  endHandTurn,
+  emptyPause,
+  clearPause,
+  applyPaused,
   applyTasksPrompt,
   applyTasksDefault,
   scriptedRun,
@@ -193,10 +208,20 @@ const backgroundStep = (flag: boolean): Step => snap => applyBackground(snap, fl
 const handStopStep = (ctx: Ctx, text: unknown, sessionId: string): Step => (snap, nowS) => handoffStep(handAtStop(ctx.hand, text, sessionId, nowS))(snap, nowS)
 
 // The main thread's busy or waiting word, read before the word step clears the flag: the handoff's notes (noteHandWord). It
-// changes nothing in the snapshot. A word of a subagent is not noted.
+// changes nothing in the snapshot. A word of a subagent is not noted. The note that paused stood is made here too (notePauseWord).
 const handWordStep = (ctx: Ctx, agentId: string | undefined, word: Word): Step => snap => {
-  if (agentId === undefined) noteHandWord(ctx.hand, word, snap.handoff === true)
+  if (agentId === undefined) {
+    noteHandWord(ctx.hand, word, snap.handoff === true)
+    notePauseWord(ctx.pause, word, snap.paused === true)
+  }
   return null
+}
+
+// Paused at a main turn's end, from what stood before it (the note, or the flag where no word cleared it); the note ends here
+const pausedStep = (ctx: Ctx, at: (prev: boolean) => boolean): Step => snap => {
+  const prev = ctx.pause.stood || snap.paused === true
+  ctx.pause.stood = false
+  return applyPaused(snap, at(prev))
 }
 
 // The main thread's waiting word replaces the command id on offer (noteCmdWord); it changes nothing in the snapshot. A busy word,
@@ -317,6 +342,9 @@ type Ctx = {
   // What the mod keeps of a session's handoffs: the id on offer, the mark that the user's hook queued one, the notes of whose turn
   // it is. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
   hand: Hand
+  // What the mod keeps to tell a paused session: whether paused stood before the turn, whether the turn has had its Stop, whether
+  // it is a Notify's own. Module memory only, never in $.state, a file or a log line (pure parts in model.ts)
+  pause: Pause
   // What the mod keeps of a session's commands from the phone: the id on offer, the last one acted on, the hold, the remote mark,
   // the act that pends, the main turn's id. Module memory only, never in $.state; only the three keys of the
   // update and a refused word's debug line (runCommand) carry any of it (pure parts in model.ts)
@@ -713,6 +741,7 @@ const runCommand = async ($: EngineInterface, ctx: Ctx, word: CommandWord, id: s
       c.pending = { word, n }
       c.cdone = id
       c.hold = holdAfter(word, c.hold)
+      c.stopStands = stopStandsAfter(word, c.stopStands)
       kick($, ctx)
       return { n, turn: c.turn }
     })
@@ -1235,6 +1264,7 @@ export const register: Register = (on, options) => {
     askCounter: 0,
     pp: emptyProgress(),
     hand: emptyHand(),
+    pause: emptyPause(),
     cmd: emptyCmd(),
     skewMs: 0,
     tasksCmd: false,
@@ -1295,6 +1325,8 @@ export const register: Register = (on, options) => {
 
   }).catch((_, e, next) => next(e))
   on('classic.PostToolUse', async ($, e, next) => {
+    // A tool that ran after a Stop: a Stop hook sent the turn on, so its end is still to come
+    if (agentOf(e) === undefined) ctx.pause.stopSeen = false
     // The question was answered or ended, or the permit's tool has run: the wait for the phone ends (noted before any await)
     stopOnTool(ctx, e)
     // Noted before any await, so the Stop that follows this call finds it
@@ -1321,6 +1353,7 @@ export const register: Register = (on, options) => {
 
   }).catch((_, e, next) => next(e))
   on('classic.PostToolUseFailure', async ($, e, next) => {
+    if (agentOf(e) === undefined) ctx.pause.stopSeen = false
     stopOnTool(ctx, e)
     try {
       closeCall(ctx.pp, (e as { tool_use_id?: unknown }).tool_use_id, ppNow(ctx))
@@ -1347,6 +1380,8 @@ export const register: Register = (on, options) => {
     let entry: Answering | null = null
     let permit: Permit | null = null
     if (agent === undefined) {
+      // A tool asked after a Stop: a Stop hook sent the turn on
+      ctx.pause.stopSeen = false
       // A new request of the main thread ends the wait for the last one
       stopAnswer(ctx)
       ctx.answer = null
@@ -1453,6 +1488,10 @@ export const register: Register = (on, options) => {
     return r
   }).catch((_, e, next) => next(e))
   on('classic.Stop', async ($, e, next) => {
+    // Read before any await: the turn has had its Stop, and whose turn it is, which handStopStep's step empties. A Notify's own
+    // turn is not his: it changes alerts, not the request.
+    const own = !turnNotHis(ctx.hand) && !ctx.pause.notify
+    if (agentOf(e) === undefined) ctx.pause.stopSeen = true
     // A new handoff's id is made over the session's id: read here, only where one could be made
     let handSession = ''
     try {
@@ -1465,13 +1504,16 @@ export const register: Register = (on, options) => {
       // Only the yes or no is kept; nothing of the reply, and nothing of the background work, is stored, logged or sent
       agentOf(e)
         ? () => null
-        : steps(wordStep(undefined, 'idle'), handStopStep(ctx, (e as { last_assistant_message?: unknown }).last_assistant_message, handSession), backgroundStep(hasBackground(e, ctx.monitorIds))),
+        : steps(wordStep(undefined, 'idle'), handStopStep(ctx, (e as { last_assistant_message?: unknown }).last_assistant_message, handSession), backgroundStep(hasBackground(e, ctx.monitorIds)),
+          pausedStep(ctx, prev => pausedAtStop(prev, own, openRowsOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands))),
     ))
     return next(e)
 
   }).catch((_, e, next) => next(e))
   on('classic.StopFailure', async ($, e, next) => {
-    await observe($, ctx, agentOf(e) ? null : wordStep(undefined, 'idle'))
+    if (agentOf(e) === undefined) ctx.pause.stopSeen = true
+    // An API error is not paused, but while a stop from the phone stands
+    await observe($, ctx, agentOf(e) ? null : steps(wordStep(undefined, 'idle'), pausedStep(ctx, () => ctx.cmd.stopStands)))
     return next(e)
 
   }).catch((_, e, next) => next(e))
@@ -1503,6 +1545,11 @@ export const register: Register = (on, options) => {
   // only this event, and a stopped agent gets no SubagentStop)
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) stopAnswer(ctx)
+    // A main turn that had no Stop (an Esc, also one on a permission prompt, or a stop from the phone; measured on Claude Code
+    // 2.1.353 and 2.1.356: on a normal end the Stop comes first). Read, and the handoff's note of the turn ended, before any await:
+    // the row of a prompt that was queued comes right after this event.
+    const noStop = !e.agentId && !ctx.pause.stopSeen
+    if (noStop) endHandTurn(ctx.hand)
     // The main turn's id is let go and the command id replaced, before any await (noteTurnComplete); the send follows the word below
     try {
       noteTurnComplete(ctx.cmd, e)
@@ -1515,17 +1562,23 @@ export const register: Register = (on, options) => {
     } catch {
       // as observe
     }
-    await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : wordStep(undefined, 'idle'))
+    await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : steps(wordStep(undefined, 'idle'), noStop ? pausedStep(ctx, () => pausedAtNoStop(e.reason, ctx.cmd.stopStands)) : () => null))
     if (!e.agentId) kickCmds($, ctx)
     return next(e)
   })
   // A turn begins: the main turn's id is held (a stop aborts it) and the command id replaced, once per main turn, never per tool
-  // call; while a stop's guard is up, a main turn that starts with other text than STOP_TEXT is aborted (noteTurnStart). An observer.
+  // call; while a stop's guard is up, a main turn that starts with other text than STOP_TEXT is aborted (noteTurnStart). The busy
+  // word is written here too: a prompt typed while a turn ran had its UserPromptSubmit then, and gets none when its own turn starts
+  // (measured on Claude Code 2.1.356), so without it a paused session would show paused while it works on that prompt. An observer.
   try {
     on('turn.start', ($, e, next) => {
       try {
         noteTurnStart(ctx.cmd, e)
-        if (!e.agentId) kickCmds($, ctx)
+        notePauseTurn(ctx.pause, e)
+        if (!e.agentId) {
+          void observe($, ctx, steps(handWordStep(ctx, undefined, 'busy'), wordStep(undefined, 'busy')))
+          kickCmds($, ctx)
+        }
       } catch {
         // an observer must not fail the event
       }
@@ -1539,8 +1592,13 @@ export const register: Register = (on, options) => {
   // whether it holds a `drop` string is read (the prompt did not enter), never the string. An observer.
   try {
     on('prompt.submit', async ($, e, next) => {
+      // Only a prompt of his ends anything here, so only a drop of his puts anything back
+      const his = ownPrompt(e as unknown as { agentId?: unknown; origin?: unknown })
+      const before = markPrompt(ctx.cmd, ctx.pause)
       try {
         if (noteCmdPrompt(ctx.cmd, e as unknown as { agentId?: unknown; origin?: unknown })) kickCmds($, ctx)
+        // He typed into a Notify's own turn: the turn is his
+        if (his) ctx.pause.notify = false
       } catch {
         // an observer must not fail the event
       }
@@ -1548,8 +1606,10 @@ export const register: Register = (on, options) => {
       // A main prompt that did not enter: the flag its UserPromptSubmit set is taken (takeDropped), and when the session was
       // at rest at that entry the busy word that hook wrote is put back to idle, as no turn.complete will
       try {
-        if (!(e as { agentId?: unknown }).agentId && typeof (r as { drop?: unknown }).drop === 'string' && takeDropped(ctx.pp)) {
-          await observe($, ctx, wordStep(undefined, 'idle'))
+        if (!(e as { agentId?: unknown }).agentId && typeof (r as { drop?: unknown }).drop === 'string') {
+          // Any drop of a prompt of his puts back what it ended: a plugin may drop it before any UserPromptSubmit (measured), so with no flag
+          if (his && undoPrompt(ctx.cmd, ctx.pause, before)) kickCmds($, ctx)
+          if (takeDropped(ctx.pp)) await observe($, ctx, steps(wordStep(undefined, 'idle'), pausedStep(ctx, prev => prev)))
         }
       } catch {
         // as observe
@@ -1651,6 +1711,7 @@ export const register: Register = (on, options) => {
     clearAll(ctx.pp)
     // The handoff's id, mark and notes go with the session id (a clear gives a new one)
     clearHand(ctx.hand)
+    clearPause(ctx.pause)
     // Commands: a clear ends the hold and forgets the id and the one acted on (the remote mark and the slot stay); the end of the
     // session forgets all of it
     try {

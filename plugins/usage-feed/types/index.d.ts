@@ -23,6 +23,9 @@ export type UsageFeedSnap = {
   // Whether, at the main thread's last Stop, Claude Code listed background work in flight or a scheduled wake-up
   // (hasBackground); absent in snapshots saved by 1.4.1 and earlier, read as false
   background?: boolean
+  // Whether the session is paused: its last turn ended with task-table rows still open, or with no Stop (an Esc, a stop from
+  // the iPhone), or a stop from the iPhone stands (pausedAtStop); absent in snapshots saved by 1.22.2 and earlier, read as false
+  paused?: boolean
   // Each limit window's figure with the time the mod first saw it (nextReadings), so that a reload of the mod keeps the
   // times; absent in snapshots saved by 1.11.0 and earlier and before a session's first update, read as no readings yet
   readings?: Readings

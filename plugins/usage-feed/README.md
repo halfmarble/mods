@@ -4,8 +4,8 @@ A Claude Code mod that tells devTopBars (the paid macOS menu-bar app) how much o
 and what each of your running sessions is doing. devTopBars shows the 5-hour and weekly limits and one bar per session,
 and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
 workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), handoff (idle, and its last reply hands
-off to a new session), or wrap-up (idle, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
-to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff). With devTopBars' switches on,
+off to a new session), paused (idle, and either its last reply shows a task table with rows still open, or you pressed Esc or stopped it from your iPhone; a devTopBars that knows this state shows it white on a dark menu bar and black on a light one, an older one as idle or wrap-up), or wrap-up (idle and not paused, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
+to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff and paused). With devTopBars' switches on,
 it can also take your answer to a question, an Allow or a Deny for a tool, a handoff or a command from your iPhone (below).
 
 usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic. Claude and
@@ -69,7 +69,8 @@ For each session, about every 10 seconds and at each change:
   and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh; or, in a session where the line described under "A
   handoff started from your iPhone" (below) was printed, a reply that says to type `/clear` and then `go`, and
   whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
-  (`background`; only yes or no is sent, nothing of the work itself);
+  (`background`; only yes or no is sent, nothing of the work itself), and whether the session stopped before your
+  request was done (`paused`; only yes is sent, nothing of the reply; "Paused", below);
 - whether the session is interactive (a `claude -p` run is not; a background session that Claude Code's daemon
   runs is, and the mod tells one from `CLAUDE_CODE_SESSION_KIND` being `bg`);
 - where the session runs (`surface`): `terminal`, `desktop` (the Claude desktop app) or `daemon` (a
@@ -115,7 +116,7 @@ It sends no prompt text, no transcript and no file contents; the one piece of a 
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for two things only, whether it gives a new session's prompt and whether it says to type `/clear` and then `go`, and keeps only the yes or no of each, nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for three things only, whether it gives a new session's prompt, whether it says to type `/clear` and then `go`, and, since 1.24.0, whether its last task table has a row still open ("Paused", below), and keeps only the yes or no of each (for the table also that there is none), nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -411,11 +412,13 @@ It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clo
 and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
 above, `$.process.run`, and, since 1.16.0, `$.ui.log` for the one debug line about a refused command ("Commands from your
 iPhone" above). It also listens to the prompts and slash commands of the session, reading only a prompt's or a
-slash command's origin kind (to end a hold when you type, and, since 1.15.0, to start the time spent at a slash command
+slash command's origin kind (to end a hold when you type, since 1.24.0 to tell whether a turn is yours, for "Paused" below, and, since 1.15.0, to start the time spent at a slash command
 you type that runs a turn), whether a prompt entered (since 1.15.0; never the reason Claude Code gives when it did not),
 and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
 20 seconds after a stop from your iPhone), whether the text that starts a turn of the main thread holds the stop's own
-prompt; it compares that text and keeps, sends and logs none of it.
+prompt, and, since 1.24.0, at every turn of the main thread, whether that text is the mod's own Notify ON or OFF prompt;
+it compares that text and keeps, sends and logs none of it. Since 1.24.0 it also reads the reason Claude Code gives for a
+main turn's end, only to tell an API error or a refusal from an Esc.
 
 ## Answering a question from your iPhone
 
@@ -561,8 +564,30 @@ answers are `{"allow":true}` and `{"allow":false}`.
   prints such a table without it is read too. If Claude Code refuses the command's name, the command is not offered and
   nothing is added to the prompt.
 
+### Paused
+
+The mod sends `paused` with an idle session whose last request is not done:
+
+- its last reply shows a task table (the shape "The task table" describes) with a row whose State starts with "next" or
+  holds "in progress". The last such table of the reply counts, and all its rows are read. A table shown only in an
+  earlier reply of the turn, or only in an `echo` call, is not seen;
+- or its last turn ended with no end of its own: you pressed Esc, or stopped it from your iPhone. An API error or a
+  refusal is not paused.
+
+A turn you did not start (another session's message, a background task's notice) and one begun by Notify ON or OFF on your
+iPhone keep what stood before when their reply shows no such table. After a stop from your iPhone the session stays
+paused until you press Continue, type or send a prompt, or clear it, whatever its replies say meanwhile. A prompt that a
+hook drops ends neither paused nor such a stop. Known gaps: Notify tapped while another session's message is being answered counts as a
+prompt of yours, and so paused is lost; so does a scheduled task's or a `/loop`'s own prompt; a Stop hook that continues a turn you did not start makes that turn read as yours; Esc pressed after a Stop hook continued a turn, before any tool of the continued part has ended or asked your permission, shows idle; Esc pressed while an
+earlier turn's background work still runs shows paused, not that work; a prompt that a hook drops while such work
+runs leaves the session busy until its next turn; and a hook slow enough to drop a prompt only after the turn it was
+typed in has ended, or after your next prompt entered, can leave paused wrong until your next prompt.
+
 ## Changes
 
+- **1.24.0**: a session that stopped before your request was done says so (`paused`, "Paused" above). A session also
+  turns busy when a prompt you typed during its last turn starts a turn of its own; until now it showed the state
+  before it until its first tool call ended.
 - **1.22.2**: a fix. When Claude sends a tool call and a question in the same reply, the tool call can end while the
   question is on screen; it no longer turns the session busy. The session stays at ask (waiting for your answer), and the
   question can still be answered from your iPhone. Only the question's own answer, or the turn's end, moves it on; a

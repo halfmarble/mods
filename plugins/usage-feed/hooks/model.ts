@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.22.2'
+export const MOD_VERSION = '1.24.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -103,7 +103,7 @@ export const TABS_SCRIPT = [
 
 export type Word = 'busy' | 'waiting' | 'idle'
 
-export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false, background: false })
+export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false, background: false, paused: false })
 
 // "<word> <epoch seconds>"
 export const wordOf = (line: string | null | undefined): string | undefined => line?.split(' ')[0]
@@ -141,13 +141,14 @@ export const applyWord = (snap: UsageFeedSnap, agentId: string | undefined, word
   const line = word === null ? null : `${word} ${nowS}`
   if (agentId === undefined || agentId === '') {
     if (line === null) return null
-    // A new turn (busy) or a question (waiting) ends the handoff and the background flag; idle leaves both as the Stop
-    // step set them
+    // A new turn (busy) or a question (waiting) ends the handoff, the background flag and paused; idle leaves the three as
+    // the Stop step set them
     const handoff = word === 'idle' ? (snap.handoff ?? false) : false
     const background = word === 'idle' ? (snap.background ?? false) : false
-    const same = (snap.handoff ?? false) === handoff && (snap.background ?? false) === background
-    if (wordOf(snap.main) === word) return same ? null : { ...snap, handoff, background }
-    return { ...snap, main: line, handoff, background }
+    const paused = word === 'idle' ? (snap.paused ?? false) : false
+    const same = (snap.handoff ?? false) === handoff && (snap.background ?? false) === background && (snap.paused ?? false) === paused
+    if (wordOf(snap.main) === word) return same ? null : { ...snap, handoff, background, paused }
+    return { ...snap, main: line, handoff, background, paused }
   }
   const key = agentKey(agentId)
   const agents = { ...snap.agents }
@@ -166,6 +167,9 @@ export const applyHandoff = (snap: UsageFeedSnap, handoff: boolean): UsageFeedSn
 
 // The snapshot with the background flag set, or null when it already holds that value
 export const applyBackground = (snap: UsageFeedSnap, background: boolean): UsageFeedSnap | null => ((snap.background ?? false) === background ? null : { ...snap, background })
+
+// The snapshot with paused set, or null when it already holds that value
+export const applyPaused = (snap: UsageFeedSnap, paused: boolean): UsageFeedSnap | null => ((snap.paused ?? false) === paused ? null : { ...snap, paused })
 
 // The background_tasks types whose end wakes the session. 'monitor', 'dream', 'auto-mode scan', 'memory import', 'MCP
 // task' and 'teammate' are not counted; a task the Monitor tool started is counted by its id (monitorTaskId), whatever
@@ -367,7 +371,7 @@ export const noteHandWord = (h: Hand, word: Word, handoff: boolean): void => {
 // note of the turn's rows and the note that a handoff stood end here.
 export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: number): boolean => {
   const go = h.queued && isGoHandoff(text)
-  const notHis = h.turn.foreign && !h.turn.own
+  const notHis = turnNotHis(h)
   const stood = h.stood
   h.turn = { foreign: false, own: false }
   h.stood = null
@@ -385,6 +389,17 @@ export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: numb
   return false
 }
 
+// Whether the running main turn is not his: a message from another agent or session or a task's notice began it, and no row of
+// his came in it. Read before handAtStop or endHandTurn empties the note.
+export const turnNotHis = (h: Hand): boolean => h.turn.foreign && !h.turn.own
+
+// A main turn that ended with no Stop (an Esc, an abort): the note that a handoff stood is kept only for a turn that is not his,
+// as at a Stop, so a turn of his that he interrupts ends the handoff for good; the note of the turn's rows ends here
+export const endHandTurn = (h: Hand): void => {
+  if (!turnNotHis(h)) h.stood = null
+  h.turn = { foreign: false, own: false }
+}
+
 // Whether the id held may be offered: an id is held; the snapshot's flag is true; the main thread is idle; no background work;
 // no ask is open; the session is interactive, its surface terminal, Claude Code at least CC_MIN_HANDOFF_VERSION; and a wait loop
 // can run for it (its tty is Terminal's)
@@ -400,6 +415,59 @@ export const handoffOffer = (p: OfferIn): boolean =>
   versionAtLeast(p.version, CC_MIN_HANDOFF_VERSION) &&
   p.tty
 
+
+// ---------------------------------------------------------------- paused
+
+// What the mod keeps to tell a session that stopped before its request was done, in module memory only: stood a note that paused
+// stood when a turn began (the busy or waiting word that clears the snapshot's flag sets it, the turn's end takes it); stopSeen
+// whether the running main turn has had its Stop or StopFailure; notify whether that turn is the mod's own Notify ON or OFF prompt
+export type Pause = { stood: boolean; stopSeen: boolean; notify: boolean }
+export const emptyPause = (): Pause => ({ stood: false, stopSeen: false, notify: false })
+
+// A clear or the session's end
+export const clearPause = (p: Pause): void => {
+  p.stood = false
+  p.stopSeen = false
+  p.notify = false
+}
+
+// A turn.start of the main thread: no Stop seen yet. The turn is a Notify's only when its whole text is one of the two constants: a
+// turn that joins one to a prompt of his is his. A subagent's turn touches nothing.
+export const notePauseTurn = (p: Pause, e: { agentId?: unknown; text?: unknown }): void => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return
+  p.stopSeen = false
+  p.notify = typeof e.text === 'string' && (e.text.trim() === QUIET_TEXT || e.text.trim() === NOTIFY_TEXT)
+}
+
+// The main thread's busy or waiting word, read before it clears the flag (paused: whether the flag is true now)
+export const notePauseWord = (p: Pause, word: Word, paused: boolean): void => {
+  if (word !== 'idle' && paused) p.stood = true
+}
+
+// Whether the last task table of a reply (the shape tasksOf takes) has a row still open: its State starts with "next" or holds
+// "in progress", Markdown marks aside. Every row is read, with no limit on their number. Null when the text holds no such table.
+// Only this yes, no or none is kept, never a word of the reply.
+export const openRowsOf = (text: unknown): boolean | null => {
+  if (typeof text !== 'string') return null
+  const lines = text.split('\n').map(l => l.trim())
+  let open: boolean | null = null
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!TASKS_HEADER.test(lines[i]!) || !TASKS_SEPARATOR.test(lines[i + 1]!)) continue
+    const rows: string[] = []
+    for (let j = i + 2; j < lines.length && lines[j]!.startsWith('|'); j++) rows.push(lines[j]!)
+    // A "|" inside a cell is written "\|"; the State is the third cell
+    if (rows.length > 0) open = rows.some(r => /^[\s*_`]*next\b|in progress/i.test(r.split(/(?<!\\)\|/)[3] ?? ''))
+  }
+  return open
+}
+
+// Paused at the main thread's Stop. prev: whether it stood before the turn; own: whether the turn is his; open: openRowsOf the
+// reply; stopStands: a stop from the phone stands. A table decides; with none, a turn of his ends it and any other keeps it.
+export const pausedAtStop = (prev: boolean, own: boolean, open: boolean | null, stopStands: boolean): boolean => stopStands || (open ?? (own ? false : prev))
+
+// Paused at the end of a main turn that had no Stop: yes (an Esc, a stop from the phone), but for an API error or a refusal, where
+// only a phone stop that stands keeps it
+export const pausedAtNoStop = (reason: unknown, stopStands: boolean): boolean => stopStands || (reason !== 'error' && reason !== 'refusal')
 
 // ---------------------------------------------------------------- commands from the phone
 
@@ -448,7 +516,8 @@ export type Guard = { abort: (turnId: string) => void; n: number; expired: boole
 // What the mod keeps of a session's commands, in module memory only (never in $.state; only the three keys of the update
 // and a refused word's debug line carry any of it): cid the id offered now, or none; cdone the last id the mod acted on; hold; remote the mark that
 // Remote Control was turned on; pending; acts and counter raised for every act and every id made (an id is never reused);
-// turn the main turn's id, from its turn.start to its turn.complete; guard a stop's guard
+// turn the main turn's id, from its turn.start to its turn.complete; guard a stop's guard; stopStands whether a stop from the phone
+// stands: until continue, a prompt of his own of any kind (PROMPT_KINDS; the hold is kept through one by Remote Control) or a clear
 export type Cmd = {
   cid: string | null
   cdone: string | null
@@ -459,8 +528,9 @@ export type Cmd = {
   counter: number
   turn: string | null
   guard: Guard | null
+  stopStands: boolean
 }
-export const emptyCmd = (): Cmd => ({ cid: null, cdone: null, hold: 'none', remote: false, pending: null, acts: 0, counter: 0, turn: null, guard: null })
+export const emptyCmd = (): Cmd => ({ cid: null, cdone: null, hold: 'none', remote: false, pending: null, acts: 0, counter: 0, turn: null, guard: null, stopStands: false })
 
 // A clear: the id and the one acted on go and the hold ends; the remote mark (the session's own), the slot (left to its act), and
 // the turn go on
@@ -468,6 +538,7 @@ export const clearCmd = (c: Cmd): void => {
   c.cid = null
   c.cdone = null
   c.hold = 'none'
+  c.stopStands = false
 }
 
 // The session's end: everything goes but the counters
@@ -519,6 +590,9 @@ export const commandAction = (word: unknown, s: CmdState): 'act' | 'refuse' => {
 // The hold after a word is accepted: stop holds, continue ends it, any other word leaves it
 export const holdAfter = (word: CommandWord, hold: Hold): Hold => (word === 'stop' ? 'stopped' : word === 'continue' ? 'none' : hold)
 
+// Whether a stop stands after a word is accepted, by the same rule
+export const stopStandsAfter = (word: CommandWord, v: boolean): boolean => (word === 'stop' ? true : word === 'continue' ? false : v)
+
 // The flags of the update: 1 paused (no word sets it now, kept so the bits do not move), 2 a command pends, 4 the remote mark, 8 stopped (1 and 8 never both); 0 is not sent
 export const cflagsOf = (c: Cmd): number => (c.pending !== null ? 2 : 0) | (c.remote ? 4 : 0) | (c.hold === 'stopped' ? 8 : 0)
 
@@ -532,14 +606,39 @@ export const promptArgs = (word: PromptWord, turnRuns: boolean): { text: string;
 // A prompt.submit of the main thread, read for the hold: only the agent id and the origin's kind. The user's own typing at the
 // Mac (composer) ends a hold; every other kind keeps it (a message from another session, a background task's notice, a host's
 // turn, a kind not seen yet), and so does a row with an agent id. A prompt of his own of any kind (PROMPT_KINDS: typed at the Mac,
-// sent by Remote Control or another client) takes a stop's guard down, so that his turn is not aborted. True when the hold ended.
+// sent by Remote Control or another client) takes a stop's guard down, so that his turn is not aborted, and
+// ends stopStands. True when the hold ended.
 export const noteCmdPrompt = (c: Cmd, e: { agentId?: unknown; origin?: unknown }): boolean => {
   if (typeof e.agentId === 'string' && e.agentId !== '') return false
   const kind = isObj(e.origin) ? e.origin.kind : undefined
-  if (typeof kind === 'string' && PROMPT_KINDS.includes(kind)) c.guard = null
+  if (typeof kind === 'string' && PROMPT_KINDS.includes(kind)) {
+    c.guard = null
+    c.stopStands = false
+  }
   if (kind !== 'composer' || c.hold === 'none') return false
   c.hold = 'none'
   return true
+}
+
+// Whether a prompt.submit is a prompt of his own on the main thread
+export const ownPrompt = (e: { agentId?: unknown; origin?: unknown }): boolean => {
+  if (typeof e.agentId === 'string' && e.agentId !== '') return false
+  const kind = isObj(e.origin) ? e.origin.kind : undefined
+  return typeof kind === 'string' && PROMPT_KINDS.includes(kind)
+}
+
+// What a prompt of the main thread may end before it is known to enter: read before noteCmdPrompt, put back by undoPrompt when the
+// prompt did not enter (prompt.submit answered drop), unless a word from the phone acted meanwhile. The guard is not put back.
+// True when the hold came back.
+export type PromptMark = { hold: Hold; stopStands: boolean; notify: boolean; acts: number }
+export const markPrompt = (c: Cmd, p: Pause): PromptMark => ({ hold: c.hold, stopStands: c.stopStands, notify: p.notify, acts: c.acts })
+export const undoPrompt = (c: Cmd, p: Pause, m: PromptMark): boolean => {
+  p.notify = p.notify || (m.notify && c.turn !== null)
+  if (c.acts !== m.acts) return false
+  const held = c.hold !== m.hold
+  c.hold = m.hold
+  c.stopStands = m.stopStands
+  return held
 }
 
 // A turn.start: the main turn's id is held and the id offered is replaced (once per main turn, never per tool call). While a stop's
@@ -753,6 +852,7 @@ export const buildUpdate = (
     ...(extra.asks !== undefined && Object.keys(extra.asks.agents).length > 0 ? { agent_asks: extra.asks.agents } : {}),
     ...(snap.handoff === true ? { handoff: true as const } : {}),
     ...(snap.background === true ? { background: true as const } : {}),
+    ...(snap.paused === true ? { paused: true as const } : {}),
     ...(extra.step != null ? { step: extra.step } : {}),
     ...(extra.prompt != null ? { prompt: extra.prompt } : {}),
     ...(extra.hid != null ? { hid: extra.hid } : {}),
@@ -916,7 +1016,7 @@ export const madeRequest = (rows: readonly { role: string; text: string }[] | { 
 // A clear also forgets that the conversation had a task table (tasksHad, left out: absent is false); the /usage-feed-tasks setting stays
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => {
   const { tasksHad: _had, ...kept } = snap
-  return { ...kept, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false }
+  return { ...kept, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false, paused: false }
 }
 
 // ---------------------------------------------------------------- what a waiting session asks, and where it runs
