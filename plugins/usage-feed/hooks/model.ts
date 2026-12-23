@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.24.0'
+export const MOD_VERSION = '1.25.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -30,6 +30,23 @@ export const REPLY_MAX_BYTES = 128
 export const WAIT_RACE_MS = 28000
 export const SELECT_TIMEOUT_MS = 3000
 export const TTY_READ_TIMEOUT_MS = 1500
+// The one read of the session's CPU time: perl's parent is the claude process, as TTY_SCRIPT's is. It lists
+// the live tree under that process (/bin/ps -A -o pid=,ppid=) and adds, for each member, its own and its finished children's
+// CPU time, from the proc_info syscall (SYS_proc_info 336, call 9, flavor 4 = rusage_info_v4: ri_user_time, ri_system_time,
+// ri_child_user_time, ri_child_system_time, in timebase units), turned into ns by hw.tbfrequency. It prints
+// "<root pid> <members> <cpu ns>"; a failure of the lookups exits 1 and prints nothing. Read by parseCpuLine.
+// A reading takes about 20 ms; the limit is short because the send waits for it
+export const CPU_READ_TIMEOUT_MS = 1000
+export const CPU_SCRIPT = String.raw`my $root = getppid(); my %kids;
+open(my $ps, '-|', '/bin/ps', '-A', '-o', 'pid=,ppid=') or exit 1;
+while (<$ps>) { my ($p, $pp) = split; push @{$kids{$pp}}, $p if defined $pp }
+close $ps;
+my $tb = qx{/usr/sbin/sysctl -n hw.tbfrequency}; chomp $tb; exit 1 unless $tb =~ /^[0-9]+$/ && $tb > 0;
+my @todo = ($root); my %seen; my ($n, $sum) = (0, 0);
+while (@todo) { my $p = shift @todo; next if $seen{$p}++; push @todo, @{$kids{$p} || []};
+  my $buf = "\0" x 512; next if syscall(336, 9, $p+0, 4, 0, $buf, 0) != 0;
+  my @q = unpack("x16 Q12", $buf); $n++; $sum += $q[0]+$q[1]+$q[10]+$q[11]; }
+printf "%d %d %.0f\n", $root, $n, $sum * 1e9 / $tb;`
 // The child's parent is the claude process: its TERM_PROGRAM and the tty it runs on, as "Apple_Terminal ttys007"
 // The one read of which Terminal tab is in front: the answer is read by parseFrontLine, as "true, /dev/ttys003"
 export const FRONT_ARGV = ['/usr/bin/osascript', '-e', 'tell application "Terminal" to get {frontmost, tty of selected tab of front window}']
@@ -824,6 +841,8 @@ export const buildRecord = (r: RecordIn) => {
 // extra.tasksOn: whether /usage-feed-tasks is on in this session (snap.tasksPrompt), given only for an app whose reply said
 // "tasks", while the command is served and the conversation has had no table (snap.tasksHad), right before tasks; sent as
 // state.tasks_on, so that the app can tell "off" from "on with no table yet".
+// extra.cpu: the session's CPU reading {pid, ns, at} (CPU_SCRIPT, readCpu), given only for an app whose reply said "cpu" and only
+// while a reading is held, after tasks; sent as state.cpu.
 export const buildUpdate = (
   snap: UsageFeedSnap,
   interactive: boolean,
@@ -832,7 +851,7 @@ export const buildUpdate = (
   readsTabs = false,
   tabs: Tabs | null = null,
   updateResult: UpdateResult | null = null,
-  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number; tasksOn?: boolean; tasks?: TasksOut | null } = {},
+  extra: { asks?: SentAsks; surface?: Surface | null; focus?: Focus | null; step?: Step | null; prompt?: PromptOut | null; hid?: string | null; cid?: string | null; cdone?: string | null; cflags?: number; tasksOn?: boolean; tasks?: TasksOut | null; cpu?: Cpu | null } = {},
 ) => ({
   v: WIRE_VERSION,
   kind: 'update' as const,
@@ -861,6 +880,7 @@ export const buildUpdate = (
     ...(extra.cflags != null && extra.cflags !== 0 ? { cflags: extra.cflags } : {}),
     ...(extra.tasksOn != null ? { tasks_on: extra.tasksOn } : {}),
     ...(extra.tasks != null ? { tasks: extra.tasks } : {}),
+    ...(extra.cpu != null ? { cpu: extra.cpu } : {}),
   },
   ...(tabs !== null ? { tabs } : {}),
   ...(updateResult !== null ? { update_result: updateResult } : {}),
@@ -1393,14 +1413,15 @@ export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind 
 // tasks: its "tasks" is an integer of 1 or more (it then takes state.tasks, the session's task table); present only when so
 // hand: its "hand" is an integer of 1 or more (it then takes state.hid and may answer a wait with a handoff); present only when so.
 // cmds: its "cmds" is an integer of 1 or more (it then takes state.cid, state.cdone and state.cflags and may answer a wait with a command); present only when so.
-export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; tasks?: true; hand?: true; cmds?: true }
+// cpu: its "cpu" is an integer of 1 or more (it then takes state.cpu, and the mod reads the session's CPU time); present only when so.
+export type Reply = { tabs: boolean; wait: boolean; update: string | null; asks: boolean; answers: boolean; permits: boolean; steps?: true; tasks?: true; hand?: true; cmds?: true; cpu?: true }
 export const parseReply = (text: unknown): Reply => {
   const none: Reply = { tabs: false, wait: false, update: null, asks: false, answers: false, permits: false }
   if (typeof text !== 'string' || utf8(text).length > REPLY_MAX_BYTES) return none
   try {
     const v: unknown = JSON.parse(text)
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return none
-    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; tasks?: unknown; hand?: unknown; cmds?: unknown }
+    const o = v as { tabs?: unknown; wait?: unknown; update?: unknown; asks?: unknown; steps?: unknown; tasks?: unknown; hand?: unknown; cmds?: unknown; cpu?: unknown }
     return {
       tabs: o.tabs === true,
       wait: o.wait === true,
@@ -1412,6 +1433,7 @@ export const parseReply = (text: unknown): Reply => {
       ...(typeof o.tasks === 'number' && Number.isInteger(o.tasks) && o.tasks >= 1 ? { tasks: true as const } : {}),
       ...(typeof o.hand === 'number' && Number.isInteger(o.hand) && o.hand >= 1 ? { hand: true as const } : {}),
       ...(typeof o.cmds === 'number' && Number.isInteger(o.cmds) && o.cmds >= 1 ? { cmds: true as const } : {}),
+      ...(typeof o.cpu === 'number' && Number.isInteger(o.cpu) && o.cpu >= 1 ? { cpu: true as const } : {}),
     }
   } catch {
     return none
@@ -1473,6 +1495,17 @@ export const parseAnswerReply = (text: unknown): AnswerReply => {
   } catch {
     return bad
   }
+}
+
+// CPU_SCRIPT's output: three positive integers, "<root pid> <members> <cpu ns>"; anything else is null (the update then
+// carries no cpu: absent, never 0). The cpu ns is the live tree's cumulative CPU time, own and finished children's.
+export type Cpu = { pid: number; ns: number; at: number }
+export const parseCpuLine = (stdout: unknown): { pid: number; ns: number } | null => {
+  if (typeof stdout !== 'string') return null
+  const m = /^(\d{1,15}) (\d{1,15}) (\d{1,15})\s*$/.exec(stdout)
+  if (m === null) return null
+  const [pid, members, ns] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  return pid > 0 && members > 0 && ns > 0 ? { pid, ns } : null
 }
 
 // TTY_SCRIPT's output: the tty's device path, only when the program is exactly Apple_Terminal and the tty is ttys and
