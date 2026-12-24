@@ -99,6 +99,7 @@ import {
   emptyCmd,
   emptyHand,
   emptyProgress,
+  emptyInFront,
   emptySnap,
   endCmd,
   hasBackground,
@@ -293,7 +294,7 @@ type Ctx = {
   timer: { cancel: () => void } | null
   tail: Promise<unknown>
   // Terminal's tab bar, read only while devTopBars asks; kept in module memory, never in $.state
-  reader: { asked: boolean; busy: boolean; slow: boolean; lastMs: number; timer: { cancel: () => void } | null; tabs: Tabs | null }
+  reader: { asked: boolean; busy: boolean; slow: boolean; lastMs: number; timer: { cancel: () => void } | null; tabs: Tabs | null; frontEmpty: boolean }
   // Updates sent without tabs because they would pass a body limit (16,000 bytes, or 64,000 for an app that takes full text)
   tabsDropped: number
   // What each app takes (ctx.candidates' ids): full question text and a body of 64,000 bytes only while its latest 200 reply
@@ -966,6 +967,7 @@ const setAsk = ($: EngineInterface, ctx: Ctx, ask: boolean): void => {
     r.timer = null
     r.tabs = null
     r.slow = false
+    r.frontEmpty = false
   }
 }
 
@@ -988,10 +990,11 @@ const readTabs = async ($: EngineInterface, ctx: Ctx): Promise<void> => {
     r.busy = false
   }
   if (!r.asked || ctx.closed) return
-  const next = nextTabs(r.tabs, outcome, Math.floor((await $.clock.now()) / 1000))
+  const next = nextTabs(r.tabs, outcome, Math.floor((await $.clock.now()) / 1000), r.frontEmpty)
   const changed = tabsKey(next) !== tabsKey(r.tabs)
   r.tabs = next
   r.slow = slowAfter(outcome, r.slow)
+  r.frontEmpty = emptyInFront(outcome)
   if (changed) kick($, ctx)
 }
 
@@ -1251,7 +1254,7 @@ export const register: Register = (on, options) => {
     closed: false,
     timer: null,
     tail: Promise.resolve(),
-    reader: { asked: false, busy: false, slow: false, lastMs: 0, timer: null, tabs: null },
+    reader: { asked: false, busy: false, slow: false, lastMs: 0, timer: null, tabs: null, frontEmpty: false },
     tabsDropped: 0,
     update: { busy: false, done: new Set(), result: null },
     wait: { tty: null, loops: new Map(), failedAt: new Map(), selecting: false },

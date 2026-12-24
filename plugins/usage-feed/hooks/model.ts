@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.26.0'
+export const MOD_VERSION = '1.27.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -81,7 +81,8 @@ export const PERMIT_DENY_MESSAGE = 'Denied from the phone. Do not do this anothe
 // Claude Code's status marks in a tab title, each followed by a space
 export const TAB_MARKS = ['\u2733', '\u25d0', '\u25d1']
 // Each window's tab titles joined by the unit separator, one window to a line; a window with no tab group (one tab)
-// gives its own title
+// gives its own title. With no window at all while Terminal is the app in front, the record separator alone
+// (EMPTY_IN_FRONT)
 export const TABS_SCRIPT = [
   "set AppleScript's text item delimiters to (character id 31)",
   'set out to ""',
@@ -96,6 +97,7 @@ export const TABS_SCRIPT = [
   '      end try',
   '    end try',
   '  end repeat',
+  '  if out is "" and frontmost then set out to character id 30',
   'end tell',
   'return out',
   '',
@@ -1292,6 +1294,7 @@ export type Tabs = {
   refused?: 'accessibility' | 'automation'
   failed?: 'timeout' | 'error'
   stalled?: 'timeout'
+  empty?: true
 }
 export type ReadOutcome = { kind: 'ok'; stdout: string } | { kind: 'refused'; word: 'accessibility' | 'automation' } | { kind: 'timeout' } | { kind: 'error' }
 
@@ -1350,21 +1353,28 @@ export const classifyExit = (stderr: string): ReadOutcome => {
 export const classifyReject = (message: string, elapsedMs: number): ReadOutcome =>
   /time(d)?[ -]?out|still running after/i.test(message) || elapsedMs >= TABS_READ_TIMEOUT_MS ? { kind: 'timeout' } : { kind: 'error' }
 
-// A read with no window at all (Terminal off the current Space, or none open) writes no line
-const hasWindow = (stdout: string): boolean => stdout.split('\n').some(l => l !== '')
+// What TABS_SCRIPT writes when macOS gives it no window although Terminal is the app in front
+const EMPTY_IN_FRONT = '\u001e'
+export const emptyInFront = (o: ReadOutcome): boolean => o.kind === 'ok' && o.stdout.trim() === EMPTY_IN_FRONT
 
-// The reader's tabs after one read; prev is null before any
-export const nextTabs = (prev: Tabs | null, o: ReadOutcome, nowS: number): Tabs | null => {
+// A read with no window at all (Terminal off the current Space, or none open) writes no line but EMPTY_IN_FRONT
+const hasWindow = (stdout: string): boolean => stdout.split('\n').some(l => l !== '' && l !== EMPTY_IN_FRONT)
+
+// The reader's tabs after one read; prev is null before any. frontBefore: the read before this one was emptyInFront. Two in
+// a row mark the kept windows `empty` (macOS gives none though Terminal is in front) until a read finds a window. One alone does
+// not: on the way back to Terminal's Space, Terminal is in front a moment before its windows are listed
+export const nextTabs = (prev: Tabs | null, o: ReadOutcome, nowS: number, frontBefore = false): Tabs | null => {
   const good = prev?.windows !== undefined
   switch (o.kind) {
     case 'ok': {
       if (hasWindow(o.stdout)) return { read_at: nowS, windows: parseWindows(o.stdout) }
+      const mark = frontBefore && emptyInFront(o) ? { empty: true as const } : {}
       // no window: the last reading stays, a stall gone
       if (good && prev !== null) {
         const { stalled: _s, ...rest } = prev
-        return rest
+        return { ...rest, ...mark }
       }
-      return { read_at: nowS, windows: [] }
+      return { read_at: nowS, windows: [], ...mark }
     }
     case 'refused':
       return { read_at: nowS, refused: o.word }
@@ -1375,8 +1385,8 @@ export const nextTabs = (prev: Tabs | null, o: ReadOutcome, nowS: number): Tabs 
   }
 }
 
-// What makes the reader send at once: the windows, the refusal, the failure or the stall changed (read_at does not)
-export const tabsKey = (t: Tabs | null): string => (t === null ? '' : JSON.stringify([t.windows, t.refused, t.failed, t.stalled]))
+// What makes the reader send at once: the windows, the refusal, the failure, the stall or the empty mark changed (read_at does not)
+export const tabsKey = (t: Tabs | null): string => (t === null ? '' : JSON.stringify([t.windows, t.refused, t.failed, t.stalled, t.empty]))
 
 // The cadence after a read: slow after a refusal or a timeout until a read succeeds; an error leaves it as it was
 export const slowAfter = (o: ReadOutcome, wasSlow: boolean): boolean => (o.kind === 'ok' ? false : o.kind === 'error' ? wasSlow : true)

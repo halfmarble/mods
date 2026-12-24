@@ -189,7 +189,8 @@ every other reply says nothing about tabs (`{}`, or other fields only, such as `
 that devTopBars knows which sessions can be asked.
 
 While asked, the mod runs `/usr/bin/osascript` about every 2 seconds, with a 1.5 second limit, one run at a time, and
-asks System Events for the title of each tab of each Terminal window. When devTopBars stops asking, the reading stops and
+asks System Events for the title of each tab of each Terminal window and, when it finds no window, whether Terminal is
+the app in front. When devTopBars stops asking, the reading stops and
 is forgotten.
 
 From each title the mod keeps only two things, and sends only those: `n`, the session name the title shows, and `f`, the
@@ -214,7 +215,13 @@ a Claude Code tab and is not sent. Names and folder names are cut to 80 UTF-16 c
 through the middle of a character's pair of units, and at most 16 windows and 48 tabs
 are sent; an update that would pass its size limit (16,000 bytes, or 64,000 for a devTopBars that takes long questions,
 above) with the tabs goes without them. A read that finds no Terminal window
-on the current desktop keeps the last reading.
+on the current desktop keeps the last reading. When two reads in a row find none although Terminal is the app in front,
+the last reading is sent with `"empty": true`, which tells devTopBars that Terminal's tabs are no longer being followed, until a read
+finds a window again:
+
+```
+"tabs": {"read_at": 1792700000, "windows": [[{"n": "alpha:fix_parser", "f": "alpha"}]], "empty": true}
+```
 
 When a read fails, `tabs` says so instead of windows, and the next reads come every 30 seconds until one works:
 
@@ -586,6 +593,9 @@ typed in has ended, or after your next prompt entered, can leave paused wrong un
 
 ## Changes
 
+- **1.27.0**: when macOS stops giving Terminal's windows after a good reading, the mod says so (`"empty": true` beside the
+  last windows, above), so that devTopBars can say that Terminal's tabs could not be read. The read also asks System
+  Events whether Terminal is the app in front.
 - **1.26.0**: the CPU time that 1.25.0 added is gone. The mod no longer reads it and sends no `state.cpu`, also to an app
   that still asks for it (`"cpu":1`). Nothing else changes.
 - **1.25.0**: an app that asked for it (`"cpu":1`) was sent the session's CPU time, `state.cpu`, read with `/usr/bin/perl`
