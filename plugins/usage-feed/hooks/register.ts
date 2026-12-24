@@ -56,11 +56,14 @@ import {
   answerableAsk,
   answersFrom,
   applyBackground,
+  applyDone, applyTurn,
   applyHandoff,
   applyWord,
   undoPrompt,
   turnNotHis,
   stopStandsAfter,
+  doneAtStop, turnAtStop, yourTurnOf,
+  finishedOf,
   pausedAtStop,
   pausedAtNoStop,
   ownPrompt,
@@ -121,6 +124,7 @@ import {
   noteCmdWord,
   noteHandRow,
   noteHandWord,
+  noteQueued,
   noteRow,
   noteSnap,
   noteTurnComplete,
@@ -213,7 +217,7 @@ const handStopStep = (ctx: Ctx, text: unknown, sessionId: string): Step => (snap
 const handWordStep = (ctx: Ctx, agentId: string | undefined, word: Word): Step => snap => {
   if (agentId === undefined) {
     noteHandWord(ctx.hand, word, snap.handoff === true)
-    notePauseWord(ctx.pause, word, snap.paused === true)
+    notePauseWord(ctx.pause, word, snap.paused === true, snap.done === true, snap.your_turn === true)
   }
   return null
 }
@@ -223,6 +227,20 @@ const pausedStep = (ctx: Ctx, at: (prev: boolean) => boolean): Step => snap => {
   const prev = ctx.pause.stood || snap.paused === true
   ctx.pause.stood = false
   return applyPaused(snap, at(prev))
+}
+
+// Done at a main turn's end, as pausedStep
+const doneStep = (ctx: Ctx, at: (prev: boolean) => boolean): Step => snap => {
+  const prev = ctx.pause.doneStood || snap.done === true
+  ctx.pause.doneStood = false
+  return applyDone(snap, at(prev))
+}
+
+// Your turn at a main turn's end, as pausedStep
+const turnStep = (ctx: Ctx, at: (prev: boolean) => boolean): Step => snap => {
+  const prev = ctx.pause.turnStood || snap.your_turn === true
+  ctx.pause.turnStood = false
+  return applyTurn(snap, at(prev))
 }
 
 // The main thread's waiting word replaces the command id on offer (noteCmdWord); it changes nothing in the snapshot. A busy word,
@@ -1341,7 +1359,7 @@ export const register: Register = (on, options) => {
     }
     // A Bash call of the main thread whose output holds the user's hook's line: the mark, a yes or no and nothing of the output
     try {
-      if (queuedMark(e)) ctx.hand.queued = true
+      noteQueued(ctx.hand, queuedMark(e))
     } catch {
       // as observe
     }
@@ -1508,7 +1526,9 @@ export const register: Register = (on, options) => {
       agentOf(e)
         ? () => null
         : steps(wordStep(undefined, 'idle'), handStopStep(ctx, (e as { last_assistant_message?: unknown }).last_assistant_message, handSession), backgroundStep(hasBackground(e, ctx.monitorIds)),
-          pausedStep(ctx, prev => pausedAtStop(prev, own, openRowsOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands))),
+          pausedStep(ctx, prev => pausedAtStop(prev, own, openRowsOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message))),
+          doneStep(ctx, prev => doneAtStop(prev, own, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message))),
+          turnStep(ctx, prev => turnAtStop(prev, own, yourTurnOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message)))),
     ))
     return next(e)
 
@@ -1516,7 +1536,7 @@ export const register: Register = (on, options) => {
   on('classic.StopFailure', async ($, e, next) => {
     if (agentOf(e) === undefined) ctx.pause.stopSeen = true
     // An API error is not paused, but while a stop from the phone stands
-    await observe($, ctx, agentOf(e) ? null : steps(wordStep(undefined, 'idle'), pausedStep(ctx, () => ctx.cmd.stopStands)))
+    await observe($, ctx, agentOf(e) ? null : steps(wordStep(undefined, 'idle'), pausedStep(ctx, () => ctx.cmd.stopStands), doneStep(ctx, () => false), turnStep(ctx, () => false)))
     return next(e)
 
   }).catch((_, e, next) => next(e))
@@ -1565,7 +1585,7 @@ export const register: Register = (on, options) => {
     } catch {
       // as observe
     }
-    await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : steps(wordStep(undefined, 'idle'), noStop ? pausedStep(ctx, () => pausedAtNoStop(e.reason, ctx.cmd.stopStands)) : () => null))
+    await observe($, ctx, e.agentId ? wordStep(e.agentId, null) : steps(wordStep(undefined, 'idle'), noStop ? steps(pausedStep(ctx, () => pausedAtNoStop(e.reason, ctx.cmd.stopStands)), doneStep(ctx, () => false), turnStep(ctx, () => false)) : () => null))
     if (!e.agentId) kickCmds($, ctx)
     return next(e)
   })
@@ -1612,7 +1632,7 @@ export const register: Register = (on, options) => {
         if (!(e as { agentId?: unknown }).agentId && typeof (r as { drop?: unknown }).drop === 'string') {
           // Any drop of a prompt of his puts back what it ended: a plugin may drop it before any UserPromptSubmit (measured), so with no flag
           if (his && undoPrompt(ctx.cmd, ctx.pause, before)) kickCmds($, ctx)
-          if (takeDropped(ctx.pp)) await observe($, ctx, steps(wordStep(undefined, 'idle'), pausedStep(ctx, prev => prev)))
+          if (takeDropped(ctx.pp)) await observe($, ctx, steps(wordStep(undefined, 'idle'), pausedStep(ctx, prev => prev), doneStep(ctx, prev => prev), turnStep(ctx, prev => prev)))
         }
       } catch {
         // as observe

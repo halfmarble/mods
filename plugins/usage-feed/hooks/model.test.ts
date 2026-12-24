@@ -71,6 +71,10 @@ import {
   isGoHandoff,
   sawQueuedLine,
   queuedMark,
+  noteQueued,
+  isClaudeGoHandoff,
+  finishedOf,
+  doneAtStop, turnAtStop, yourTurnOf,
   handoffIdOf,
   handoffOffer,
   handAtStop,
@@ -345,7 +349,7 @@ test('pure: state changes', () => {
   expect(applyWord(s1, 'lead@team-x', 'busy', 6)?.agents).toEqual({ h51b7d7b2747dec59: 'busy 6' })
   expect(s2.main).toBe('busy 5')
   const cleared = afterClear({ ...s2, title: 'T', effort: 'max', seq: 4, interactive: true }, 50)
-  expect(cleared).toEqual({ seq: 4, main: 'idle 50', agents: {}, effort: 'max', title: null, interactive: true, handoff: false, background: false, paused: false })
+  expect(cleared).toEqual({ seq: 4, main: 'idle 50', agents: {}, effort: 'max', title: null, interactive: true, handoff: false, background: false, paused: false, done: false, your_turn: false })
 })
 
 test('pure: agents sent: old busy dropped, 64 latest kept', () => {
@@ -406,7 +410,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.27.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.29.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -422,7 +426,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.27.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.29.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1170,7 +1174,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.27.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.29.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2290,7 +2294,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.27.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.29.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2331,7 +2335,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.27.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.29.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -5283,7 +5287,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.27.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.29.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5398,7 +5402,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.27.0')
+  expect(b.mod).toBe('1.29.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -6196,15 +6200,15 @@ test('sawQueuedLine: the line inside a longer line, a refusal-like line, two not
 
 test('queuedMark: a main-thread Bash call\'s stdout only: not another tool, not a subagent\'s call, not stderr, not a non-string', () => {
   const call = (extra: object) => ({ tool_name: 'Bash', tool_response: { stdout: QUEUED_OUT, stderr: '' }, ...extra })
-  expect(queuedMark(call({}))).toBe(true)
-  expect(queuedMark(call({ tool_name: 'Read' }))).toBe(false)
-  expect(queuedMark(call({ tool_name: 'Grep' }))).toBe(false)
-  expect(queuedMark(call({ agent_id: 'a1' }))).toBe(false)
-  expect(queuedMark(call({ tool_response: { stdout: '', stderr: QUEUED_OUT } }))).toBe(false)
-  expect(queuedMark(call({ tool_response: QUEUED_OUT }))).toBe(false)
-  expect(queuedMark(call({ tool_response: { stdout: [QUEUED_OUT] } }))).toBe(false)
-  expect(queuedMark(call({ tool_response: null }))).toBe(false)
-  for (const bad of [undefined, null, 'x', 5]) expect(queuedMark(bad)).toBe(false)
+  expect(queuedMark(call({}))).toBe('here')
+  expect(queuedMark(call({ tool_name: 'Read' }))).toBe(null)
+  expect(queuedMark(call({ tool_name: 'Grep' }))).toBe(null)
+  expect(queuedMark(call({ agent_id: 'a1' }))).toBe(null)
+  expect(queuedMark(call({ tool_response: { stdout: '', stderr: QUEUED_OUT } }))).toBe(null)
+  expect(queuedMark(call({ tool_response: QUEUED_OUT }))).toBe(null)
+  expect(queuedMark(call({ tool_response: { stdout: [QUEUED_OUT] } }))).toBe(null)
+  expect(queuedMark(call({ tool_response: null }))).toBe(null)
+  for (const bad of [undefined, null, 'x', 5]) expect(queuedMark(bad)).toBe(null)
 })
 
 // The Stop's step on the pure state: the flag, and the id
@@ -7648,7 +7652,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.27.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.29.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7956,7 +7960,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.27.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.29.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -8077,7 +8081,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.27.0')
+  expect(cmdPost(w).mod).toBe('1.29.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -8094,7 +8098,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.27.0')
+  expect(b.mod).toBe('1.29.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -9995,4 +9999,273 @@ test('hook: an app that still says "cpu":1 (devTopBars built for 1.25.0) is sent
   expect('cpu' in (await body($, w)).state).toBe(false)
   expect(w.sent.every((s: any) => !('cpu' in (s.body.state ?? {})))).toBe(true)
   expect(w.runs.filter(r => r.argv?.[0] === '/usr/bin/perl').length).toBe(0)
+})
+
+// ---------------------------------------------------------------- done, and a handoff queued for another folder
+
+test('isGoHandoff: the wordings real replies used that 1.27.0 missed', () => {
+  for (const text of [
+    'To load it, type `/clear` here then `go`, or in a new terminal in `~/x` run `claude go`.',
+    'Then type `/clear` and `go` here.',
+    '- **Here:** type `/clear`, press Enter, then type `go`.',
+    "- **The rest doesn't have to wait.** It can be built in a fresh session: `/clear`, then `go`.",
+    'Type **`/clear`**, then **`go`**.',
+  ])
+    expect([text, isGoHandoff(text)]).toEqual([text, true])
+  for (const bad of ['Type /clear and go to the folder.', "**Please don't type `/clear` and `go` yet.**"]) expect([bad, isGoHandoff(bad)]).toEqual([bad, false])
+})
+
+test('a handoff queued for another folder: the flag with no id, and it ends the mark of this terminal', () => {
+  const out = (stdout: string) => ({ tool_name: 'Bash', tool_response: { stdout } })
+  const elsewhere = 'queued /h/1.md (900 characters)\nTo load it in a new terminal in /w/other: `claude go`.'
+  expect(queuedMark(out(elsewhere))).toBe('elsewhere')
+  expect(queuedMark(out('nothing queued'))).toBe(null)
+  const reply = 'The prompt is queued. In a new terminal in `/w/other`, type `claude go`. If that does not load it, paste this.'
+  const h = emptyHand()
+  expect(stopOn(h, reply)).toBe(false)
+  noteQueued(h, 'here')
+  noteQueued(h, null)
+  expect(h.queued).toBe(true)
+  noteQueued(h, 'elsewhere')
+  expect([h.queued, h.elsewhere]).toEqual([false, true])
+  expect(stopOn(h, 'To load it: `/clear`, then `go`.')).toBe(false)
+  expect(stopOn(h, reply)).toBe(true)
+  expect(h.id).toBe(null)
+  expect(isClaudeGoHandoff('Type `claude "go some_task"`.')).toBe(true)
+  for (const bad of ['Do not type `claude go` yet.', 'Ask claude to go on.', 'Run `claude go-fast`.', null]) expect([bad, isClaudeGoHandoff(bad)]).toEqual([bad, false])
+})
+
+test('finishedOf: a mark that says finished, any mark that says open, and none', () => {
+  const table = (state: string) => `| # | Task | State | Time left (reasoned) |\n|---|---|---|---|\n| 1 | a | done | — |\n| 2 | b | ${state} | — |`
+  const rows: [unknown, boolean | null][] = [
+    ['**1. Outcome: done.** The old rig', true],
+    ['1. **Outcome:** done, and pushed.', true],
+    ['**Progress: 8/8 tasks (100%).**', true],
+    [table('done'), true],
+    ['Outcome: partly done.', false],
+    ['1. **Outcome:** done, except the push.', false],
+    ['Outcome: done, but not seen on screen.\n\nProgress: 5/5 tasks (100%).', true],
+    ['Progress: 7/7 tasks (100%).\n\n' + table('done') + '\n\n1. **Outcome:** done, except the push.', true],
+    ['Outcome: done, except the push.\n\n' + table('done'), true],
+    ['Outcome: done, except the push.\nProgress: 4/5 tasks (80%).', false],
+    ['Outcome: done, except the push.\nProgress: 5/5 tasks (100%).\n\n' + table('next'), false],
+    ['Outcome: done, but partially.\nProgress: 3/3 tasks', false],
+    ['Outcome: done, but only in part.\nProgress: 3/3 tasks', false],
+    ['Outcome: partly done.\nProgress: 3/3 tasks', false],
+    ['Outcome: not done.\n\n' + table('done'), false],
+    ['Outcome: done in part.\nProgress: 3/3 tasks', false],
+    ['Outcome: done except `a.b`.', false],
+    ['Outcome: done. Nothing changed but the docs.', true],
+    [table('blocked'), false],
+    [table('waits for your go'), false],
+    [table('dropped'), true],
+    ['```\n' + table('done') + '\n```', null],
+    ['**Outcome: not done.**', false],
+    ['Progress: 7/8 tasks (88%).', false],
+    [table('next'), false],
+    ['Outcome: done.\n\nProgress: 3/4 tasks (75%).', false],
+    [`Outcome: done.\n\n${table('in progress')}`, false],
+    ['Progress: 1/2 tasks (50%).\nProgress: 2/2 tasks (100%).', true],
+    ['Outcome: the review is done.', null],
+    ['Progress: 0/0 tasks.', null],
+    ['```\nOutcome: done.\n```', null],
+    ['All good, that is done.', null],
+    [undefined, null],
+  ]
+  for (const [text, want] of rows) expect([text, finishedOf(text)]).toEqual([text, want])
+})
+
+test('doneAtStop: a mark decides; with none, his turn ends it and any other keeps it', () => {
+  for (const prev of [false, true])
+    for (const own of [false, true]) {
+      expect(doneAtStop(prev, own, true)).toBe(true)
+      expect(doneAtStop(prev, own, false)).toBe(false)
+      expect(doneAtStop(prev, own, null)).toBe(own ? false : prev)
+    }
+})
+
+const flags = async ($: any, w: CW): Promise<string> => {
+  const s = await cmdState($, w)
+  return [word(s.main), ...['handoff', 'paused', 'done', 'your_turn'].filter(k => s[k] === true)].join(' ')
+}
+
+test('done hook: a finished reply is done; a turn not his keeps it, his ends it, and a cut-off or failed turn is not done', async ($, on) => {
+  const FINISHED = '**1. Outcome: done.** Built.\n\n**Progress: 8/8 tasks (100%).**'
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await begins($, w, 'T1', 'composer')
+  expect(await flags($, w)).toBe('busy')
+  await ends($, w, 'T1', FINISHED)
+  expect(await flags($, w)).toBe('idle done')
+  await begins($, w, 'T2', 'peer')
+  expect(await flags($, w)).toBe('busy')
+  await ends($, w, 'T2', 'Noted.')
+  expect(await flags($, w)).toBe('idle done')
+  await begins($, w, 'T3', 'peer')
+  await ends($, w, 'T3', OPEN)
+  expect(await flags($, w)).toBe('idle paused')
+  await begins($, w, 'T4', 'composer')
+  await ends($, w, 'T4', FINISHED)
+  await begins($, w, 'T5', 'composer')
+  await ends($, w, 'T5', 'Yes, it is there.')
+  expect(await flags($, w)).toBe('idle')
+  await begins($, w, 'T6', 'composer')
+  await ends($, w, 'T6', FINISHED)
+  await begins($, w, 'T7', 'composer')
+  await cutOff($, w, 'T7')
+  expect(await flags($, w)).toBe('idle paused')
+  await begins($, w, 'T8', 'composer')
+  await ends($, w, 'T8', FINISHED)
+  await begins($, w, 'T9', 'peer')
+  await stopFail($)
+  await w.clock.settle()
+  expect(await flags($, w)).toBe('idle')
+})
+
+test('handoff hook: one queued for another folder sends the flag with no hid', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await begins($, w, 'T1', 'composer')
+  await tool($, { tool_response: { stdout: 'queued /h/1.md (900 characters)\nTo load it in a new terminal in /w/other: `claude go`.' } })
+  await ends($, w, 'T1', 'The prompt is queued: in a new terminal in `/w/other`, type `claude go`.')
+  expect(await flags($, w)).toBe('idle handoff')
+  expect('hid' in (await cmdState($, w))).toBe(false)
+})
+
+test('done hook: open rows in his turn, then a finished reply with no table in a turn not his: done, not paused', async ($, on) => {
+  for (const kind of ['peer', 'task-notification']) expect([kind, pausedAtStop(true, false, null, false, true)]).toEqual([kind, false])
+  expect(pausedAtStop(true, false, null, true, true)).toBe(true)
+  expect(pausedAtStop(true, false, null, false, false)).toBe(true)
+  const w = await pausedOpen($, on)
+  await begins($, w, 'T2', 'peer')
+  await ends($, w, 'T2', 'The second check is still at work.')
+  expect(await flags($, w)).toBe('idle paused')
+  await begins($, w, 'T3', 'task-notification')
+  await ends($, w, 'T3', '**1. Outcome: done.** Built.\n\n**Progress: 8/8 tasks (100%).**')
+  expect(await flags($, w)).toBe('idle done')
+})
+
+test('your turn pure: yourTurnOf reads the current row only, by what its State says', () => {
+  const NOW = 'in progress ← I am here'
+  const yes = [
+    `${NOW}, waiting for you`, `${NOW}, waits on your print`, `${NOW} (waits on you)`, `**${NOW}**, waiting for your run`, `${NOW} (blocked on your run)`,
+    'next, needs you', 'next, needs your terminal', 'blocked: needs your phone and a tap', 'next, waits on your go', 'next, on your word', 'next, only on your word',
+    'blocked: your go needed to quit the running copy', 'next (yours)', 'next (you, needs your password)', 'next, your step', 'on hold until you decide',
+    'next, after you run the command', 'not started: needs your go', 'waiting on you', 'blocked: that copy is yours; I will not quit it without your go',
+    'next (your part: the form)', 'waiting: you quit the app, then tell me', 'next, awaits your answer', 'next (after your restart)', 'next (on your "go on")',
+    'next, not merged without your go', 'next, on your `go`', 'next, holding on your word', 'next, to be sent on your go', `${NOW}, waits on your print; the suite does not need a rerun`, 'next, needs your go; not blocked by the gate',
+    'paused: waits on your print', `${NOW}, the run stopped; waits on you`,
+  ]
+  const no = [
+    NOW, 'next', `${NOW}, paused at your word`, `${NOW}, paused on your word`, `${NOW}, stopped on your word`, 'next, in a fresh session (your pick)',
+    'next, after the gate (your choice: "Gate first")', `${NOW} (round 1, then your change)`, `${NOW}, waiting on the checks`, `${NOW}, waiting for the load`,
+    'next, held by the pause', 'blocked: the other session holds the phone', 'done, waited on you', 'dropped, needs you',
+    `${NOW} (merging on your go)`, `${NOW}, does not need you`, `${NOW}, no longer waits on you`, 'next, doesn\'t need your go',
+    `${NOW} (started on your word)`, 'next (you asked for it)', 'next (your word given, after task 1)', `${NOW}, not waiting on you`, `${NOW} (second pass after your ruling)`, `${NOW} (fixing your part of the table)`,
+  ]
+  for (const s of yes) expect([s, yourTurnOf(TABLE('done', s))]).toEqual([s, true])
+  for (const s of no) expect([s, yourTurnOf(TABLE('done', s))]).toEqual([s, false])
+  // the row in progress decides; with none, the first one open; a later row that waits is not read
+  expect(yourTurnOf(TABLE('done', NOW, 'next, waits on your go'))).toBe(false)
+  expect(yourTurnOf(TABLE('next, needs you', NOW))).toBe(false)
+  expect(yourTurnOf(TABLE('next', 'next, needs you'))).toBe(false)
+  expect(yourTurnOf(TABLE(NOW, `${NOW}, waiting for you`))).toBe(true)
+  expect([yourTurnOf('Waiting for you.'), yourTurnOf(undefined), yourTurnOf(TABLE('done'))]).toEqual([null, null, false])
+  // a table in fenced code is an example, as for finishedOf
+  expect(yourTurnOf('Outcome: done.\n\n```\n' + TABLE('next, needs you') + '\n```')).toBe(null)
+  // a row "next" or "in progress" is also open for paused, so an app that does not know your turn shows paused
+  expect(openRowsOf(TABLE('done', `${NOW}, waiting for you`))).toBe(true)
+})
+
+test('your turn pure: turnAtStop: a table decides, his turn or a finished reply ends it, another keeps it, a phone stop wins', () => {
+  // prev, own, waits, stopStands, finished
+  const rows: [boolean, boolean, boolean | null, boolean, boolean | null, boolean][] = [
+    [false, true, true, false, false, true],
+    [true, true, false, false, false, false],
+    [true, true, null, false, null, false],
+    [true, false, null, false, null, true],
+    [true, false, null, false, true, false],
+    [false, false, null, false, null, false],
+    [true, false, true, true, false, false],
+  ]
+  for (const [prev, own, waits, stands, fin, want] of rows) expect([prev, own, waits, stands, fin, turnAtStop(prev, own, waits, stands, fin)]).toEqual([prev, own, waits, stands, fin, want])
+})
+
+test('your turn hook: it stands through turns he did not start, beside background work, and ends with his prompt, an Esc or a finished reply', async ($, on) => {
+  const WAITS = TABLE('done', 'in progress ← I am here, waits on your print', 'next')
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await begins($, w, 'T1', 'composer')
+  await ends($, w, 'T1', WAITS, { background_tasks: [{ id: 'b1', type: 'shell' }] })
+  expect(await flags($, w)).toBe('idle paused your_turn')
+  expect((await cmdState($, w)).background).toBe(true)
+  for (const [i, kind] of ['peer', 'task-notification'].entries()) {
+    await begins($, w, `P${i}`, kind)
+    expect(await flags($, w)).toBe('busy')
+    await ends($, w, `P${i}`, 'The other session has merged.')
+    expect([kind, await flags($, w)]).toEqual([kind, 'idle paused your_turn'])
+  }
+  await begins($, w, 'T2', 'composer')
+  await ends($, w, 'T2', 'Good, the joints fit.')
+  expect(await flags($, w)).toBe('idle')
+  await begins($, w, 'T3', 'composer')
+  await ends($, w, 'T3', WAITS)
+  await begins($, w, 'T4', 'peer')
+  await ends($, w, 'T4', '**1. Outcome: done.** Built.\n\n**Progress: 3/3 tasks (100%).**')
+  expect(await flags($, w)).toBe('idle done')
+  await begins($, w, 'T5', 'composer')
+  await ends($, w, 'T5', WAITS)
+  await begins($, w, 'T6', 'composer')
+  await cutOff($, w, 'T6')
+  expect(await flags($, w)).toBe('idle paused')
+})
+
+const TURN_WAITS = TABLE('done', 'in progress ← I am here, waits on your print')
+const yourTurn = async ($: any, on: any, o: CmdOpts = {}): Promise<CW> => {
+  const w = cmdWire(on, o)
+  await cmdReady($, w)
+  await begins($, w, 'Y1', 'composer')
+  await ends($, w, 'Y1', TURN_WAITS)
+  expect(await flags($, w)).toBe('idle paused your_turn')
+  return w
+}
+
+for (const how of ['error', 'StopFailure', 'clear'])
+  test(`your turn hook: a turn that ends by ${how} ends it, and a later turn not his does not bring it back`, async ($, on) => {
+    const w = await yourTurn($, on)
+    await begins($, w, 'T2', 'peer')
+    if (how === 'StopFailure') {
+      await stopFail($)
+      await turn($, { turnId: 'T2', reason: 'error' })
+    } else if (how === 'clear') await $.session.end({ reason: 'clear', sessionId: 'sess-1', resume: { id: 'sess-1' } })
+    else await cutOff($, w, 'T2', { isAborted: false, reason: how })
+    await w.clock.settle()
+    expect(await flags($, w)).toBe('idle')
+    await begins($, w, 'T3', 'peer')
+    await ends($, w, 'T3', 'Noted.')
+    expect(await flags($, w)).toBe('idle')
+  })
+
+for (const at of ['late', 'early'] as const)
+  test(`your turn hook: a prompt dropped ${at === 'late' ? 'after' : 'before'} its UserPromptSubmit leaves it standing`, async ($, on) => {
+    const drops: { at: null | 'late' | 'early' } = { at: null }
+    const w = await yourTurn($, on, { drops })
+    drops.at = at
+    await types($, w)
+    expect(await flags($, w)).toBe('idle paused your_turn')
+  })
+
+test('your turn hook: while a phone stop stands the session is paused, not your turn, whatever the table says', async ($, on) => {
+  const w = await stopped($, on)
+  await stopTurn($, w, TURN_WAITS)
+  expect(await flags($, w)).toBe('idle paused')
+  await begins($, w, 'T2', 'peer')
+  await ends($, w, 'T2', TURN_WAITS)
+  expect(await flags($, w)).toBe('idle paused')
+})
+
+test('finishedOf: a full count behind a percentage counts too', () => {
+  expect(finishedOf('Outcome: done, except the push.\n\n**100% (6/6 tasks).**')).toBe(true)
+  expect(finishedOf('83% (5/6 tasks)')).toBe(false)
+  expect(finishedOf('Coverage is 83% (5/6 files).')).toBe(null)
 })

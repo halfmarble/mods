@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.27.0'
+export const MOD_VERSION = '1.29.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -105,7 +105,7 @@ export const TABS_SCRIPT = [
 
 export type Word = 'busy' | 'waiting' | 'idle'
 
-export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false, background: false, paused: false })
+export const emptySnap = (): UsageFeedSnap => ({ seq: 0, main: null, agents: {}, effort: null, title: null, interactive: null, handoff: false, background: false, paused: false, done: false, your_turn: false })
 
 // "<word> <epoch seconds>"
 export const wordOf = (line: string | null | undefined): string | undefined => line?.split(' ')[0]
@@ -143,14 +143,18 @@ export const applyWord = (snap: UsageFeedSnap, agentId: string | undefined, word
   const line = word === null ? null : `${word} ${nowS}`
   if (agentId === undefined || agentId === '') {
     if (line === null) return null
-    // A new turn (busy) or a question (waiting) ends the handoff, the background flag and paused; idle leaves the three as
-    // the Stop step set them
+    // A new turn (busy) or a question (waiting) ends the handoff, the background flag, paused, done and your turn; idle leaves the
+    // five as the Stop step set them
     const handoff = word === 'idle' ? (snap.handoff ?? false) : false
     const background = word === 'idle' ? (snap.background ?? false) : false
     const paused = word === 'idle' ? (snap.paused ?? false) : false
-    const same = (snap.handoff ?? false) === handoff && (snap.background ?? false) === background && (snap.paused ?? false) === paused
-    if (wordOf(snap.main) === word) return same ? null : { ...snap, handoff, background, paused }
-    return { ...snap, main: line, handoff, background, paused }
+    const done = word === 'idle' ? (snap.done ?? false) : false
+    const your_turn = word === 'idle' ? (snap.your_turn ?? false) : false
+    const same =
+      (snap.handoff ?? false) === handoff && (snap.background ?? false) === background && (snap.paused ?? false) === paused && (snap.done ?? false) === done &&
+      (snap.your_turn ?? false) === your_turn
+    if (wordOf(snap.main) === word) return same ? null : { ...snap, handoff, background, paused, done, your_turn }
+    return { ...snap, main: line, handoff, background, paused, done, your_turn }
   }
   const key = agentKey(agentId)
   const agents = { ...snap.agents }
@@ -172,6 +176,12 @@ export const applyBackground = (snap: UsageFeedSnap, background: boolean): Usage
 
 // The snapshot with paused set, or null when it already holds that value
 export const applyPaused = (snap: UsageFeedSnap, paused: boolean): UsageFeedSnap | null => ((snap.paused ?? false) === paused ? null : { ...snap, paused })
+
+// The snapshot with done set, or null when it already holds that value
+export const applyDone = (snap: UsageFeedSnap, done: boolean): UsageFeedSnap | null => ((snap.done ?? false) === done ? null : { ...snap, done })
+
+// The snapshot with your turn set, or null when it already holds that value
+export const applyTurn = (snap: UsageFeedSnap, your_turn: boolean): UsageFeedSnap | null => ((snap.your_turn ?? false) === your_turn ? null : { ...snap, your_turn })
 
 // The background_tasks types whose end wakes the session. 'monitor', 'dream', 'auto-mode scan', 'memory import', 'MCP
 // task' and 'teammate' are not counted; a task the Monitor tool started is counted by its id (monitorTaskId), whatever
@@ -283,33 +293,56 @@ export const isHandoff = (text: unknown): boolean => {
 
 // ---------------------------------------------------------------- a handoff started from the phone
 
-// `/clear`, then the word "then", then `go`, each bare or in backticks, a comma or "and" allowed before "then". `go` stands alone:
-// a code span that holds more than go (`go <task>`, `claude go`) is not it
-const CLEAR_THEN_GO = /(?<![\w/])(?:`\/clear`|\/clear)(?:\s*,)?(?:\s+and)?\s+then\s+(?:`go`|go(?![\w`/-]))/i
+// `/clear`, then the word "then", then `go`, each bare or in backticks; "here", "press Enter", a comma or "and" allowed before
+// "then", and "type" or "enter" after it ("type `/clear`, press Enter, then type `go`"). Or "`/clear` and `go`", both in backticks.
+// `go` stands alone: a code span that holds more than go (`go <task>`, `claude go`) is not it
+const CLEAR_THEN_GO =
+  /(?<![\w/])(?:`\/clear`|\/clear)(?:\s+here)?(?:\s*,?\s+(?:and\s+)?press\s+(?:enter|return))?(?:\s*,)?(?:\s+and)?\s+then\s+(?:(?:type|enter)\s+)?(?:`go`|go(?![\w`/-]))|`\/clear`\s+and\s+(?:type\s+)?`go`/i
 // "not", a word ending in "n't", "no longer", "cannot", "never"
 const NEGATED = /\b(?:not|never|cannot)\b|\b\w+n['\u2019]t\b|\bno\s+longer\b/i
 
 // A reply that says how to load a queued handoff: one sentence, on one line, that holds `/clear`, then, `go` (CLEAR_THEN_GO)
 // and none of the negations (NEGATED). Two sentences or two lines are not one. The sentence alone makes no offer: the mark
-// (sawQueuedLine) must be set too. Only this yes or no is kept.
-export const isGoHandoff = (text: unknown): boolean => {
+// (sawQueuedLine) must be set too. Bold marks are left out first: they would hide the end of a sentence ("... wait.** Type ...").
+// Only this yes or no is kept.
+const saysPlainly = (text: unknown, what: RegExp): boolean => {
   if (typeof text !== 'string') return false
-  for (const line of text.split('\n'))
-    for (const sentence of line.split(/(?<=[.!?;])\s+/)) if (CLEAR_THEN_GO.test(sentence) && !NEGATED.test(sentence)) return true
+  for (const line of text.replace(/\*\*/g, '').split('\n'))
+    for (const sentence of line.split(/(?<=[.!?;])\s+/)) if (what.test(sentence) && !NEGATED.test(sentence)) return true
   return false
 }
+export const isGoHandoff = (text: unknown): boolean => saysPlainly(text, CLEAR_THEN_GO)
+
+// A reply that says how to load a queued handoff in a new terminal: `claude go` or `claude "go <task>"`, in a sentence that is not
+// negated. As above it counts only where a handoff was queued; it makes no offer, since `go` in this terminal may load nothing.
+const CLAUDE_GO = /(?<![\w/-])claude\s+(?:go(?![\w/-])|"go\s[^"\n]+")/i
+export const isClaudeGoHandoff = (text: unknown): boolean => saysPlainly(text, CLAUDE_GO)
 
 // Whether the output of a Bash call holds, as a whole line (spaces at its ends allowed), the line the user's own hook prints
 // when this terminal's process has queued a handoff (HANDOFF_LINE). Only this yes or no is kept, never the output.
 export const sawQueuedLine = (output: unknown): boolean => typeof output === 'string' && output.split('\n').some(l => l.trim() === HANDOFF_LINE)
 
-// Whether a classic.PostToolUse event of the main thread is a Bash call whose stdout holds the line (sawQueuedLine)
-export const queuedMark = (e: unknown): boolean => {
-  if (typeof e !== 'object' || e === null) return false
+// The line the same hook prints for every handoff it queues, for this terminal or for another folder
+const QUEUED_ANY = /^\s*queued \/.*\.md \(\d+ characters\)\s*$/m
+
+// What a classic.PostToolUse event of the main thread says of a queued handoff: 'here' for a Bash call whose stdout holds the
+// line of this terminal (sawQueuedLine), 'elsewhere' for one that queued a handoff without that line, null for any other
+export const queuedMark = (e: unknown): 'here' | 'elsewhere' | null => {
+  if (typeof e !== 'object' || e === null) return null
   const { tool_name, tool_response, agent_id } = e as { tool_name?: unknown; tool_response?: unknown; agent_id?: unknown }
-  if (typeof agent_id === 'string' && agent_id !== '') return false
-  if (tool_name !== 'Bash' || typeof tool_response !== 'object' || tool_response === null) return false
-  return sawQueuedLine((tool_response as { stdout?: unknown }).stdout)
+  if (typeof agent_id === 'string' && agent_id !== '') return null
+  if (tool_name !== 'Bash' || typeof tool_response !== 'object' || tool_response === null) return null
+  const { stdout } = tool_response as { stdout?: unknown }
+  if (sawQueuedLine(stdout)) return 'here'
+  return typeof stdout === 'string' && QUEUED_ANY.test(stdout) ? 'elsewhere' : null
+}
+
+// The mark kept. A Claude process queues one handoff at a time, so the last one queued decides: one for another folder ends the
+// mark of this terminal, where `go` would then load nothing
+export const noteQueued = (h: Hand, mark: 'here' | 'elsewhere' | null): void => {
+  if (mark === null) return
+  h.queued = mark === 'here'
+  h.elsewhere = mark === 'elsewhere'
 }
 
 // A handoff id: 16 lowercase hex digits, FNV-1a 64 of the session, the time, a per-process counter and the word handoff, as an
@@ -318,25 +351,27 @@ export const handoffIdOf = (p: { sessionId: string; nowS: number; counter: numbe
   fnv1a64([p.sessionId, String(p.nowS), String(p.counter), 'handoff'].join('\x1f'))
 
 // What the mod keeps of a session's handoffs, in module memory only (never in $.state, never sent or logged but the id, in the
-// one body that offers it): id the id held; queued the mark (the hook's line was seen); stood a note that a handoff stood
+// one body that offers it): id the id held; queued the mark (the hook's line was seen); elsewhere that the last handoff queued is for another folder; stood a note that a handoff stood
 // when a turn began, and whether it was a go-handoff; turn what the main thread's rows said since the last Stop (foreign:
 // another agent's or session's message or a task's notice began the turn; own: a row of any other kind); counter raised for
 // every id made; running whether a runHandoff is in progress
 export type Hand = {
   id: string | null
   queued: boolean
+  elsewhere: boolean
   stood: { go: boolean } | null
   turn: { foreign: boolean; own: boolean }
   counter: number
   running: boolean
 }
-export const emptyHand = (): Hand => ({ id: null, queued: false, stood: null, turn: { foreign: false, own: false }, counter: 0, running: false })
+export const emptyHand = (): Hand => ({ id: null, queued: false, elsewhere: false, stood: null, turn: { foreign: false, own: false }, counter: 0, running: false })
 
 // A clear or the session's end: everything goes but the counter (an id is never reused) and `running` (a handoff's own clear
 // ends the old session while runHandoff still runs)
 export const clearHand = (h: Hand): void => {
   h.id = null
   h.queued = false
+  h.elsewhere = false
   h.stood = null
   h.turn = { foreign: false, own: false }
 }
@@ -368,7 +403,7 @@ export const noteHandWord = (h: Hand, word: Word, handoff: boolean): void => {
 }
 
 // The main thread's Stop: the flag's new value. A go-handoff reply (the mark set, isGoHandoff) sets it and makes a new id; a
-// reply only isHandoff accepts sets it with no id; any other reply leaves it false unless a handoff stood and the turn was not
+// reply only isHandoff accepts, or after a handoff was queued only isClaudeGoHandoff, sets it with no id; any other reply leaves it false unless a handoff stood and the turn was not
 // his (foreign noted, own not), when it is put back, with a new id where it was a go-handoff and the mark is still set. The
 // note of the turn's rows and the note that a handoff stood end here.
 export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: number): boolean => {
@@ -383,7 +418,7 @@ export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: numb
     h.id = newId()
     return true
   }
-  if (isHandoff(text)) return true
+  if (isHandoff(text) || ((h.queued || h.elsewhere) && isClaudeGoHandoff(text))) return true
   if (stood !== null && notHis) {
     if (stood.go && h.queued) h.id = newId()
     return true
@@ -423,12 +458,15 @@ export const handoffOffer = (p: OfferIn): boolean =>
 // What the mod keeps to tell a session that stopped before its request was done, in module memory only: stood a note that paused
 // stood when a turn began (the busy or waiting word that clears the snapshot's flag sets it, the turn's end takes it); stopSeen
 // whether the running main turn has had its Stop or StopFailure; notify whether that turn is the mod's own Notify ON or OFF prompt
-export type Pause = { stood: boolean; stopSeen: boolean; notify: boolean }
-export const emptyPause = (): Pause => ({ stood: false, stopSeen: false, notify: false })
+// doneStood and turnStood are stood's twins for done and your turn.
+export type Pause = { stood: boolean; doneStood: boolean; turnStood: boolean; stopSeen: boolean; notify: boolean }
+export const emptyPause = (): Pause => ({ stood: false, doneStood: false, turnStood: false, stopSeen: false, notify: false })
 
 // A clear or the session's end
 export const clearPause = (p: Pause): void => {
   p.stood = false
+  p.doneStood = false
+  p.turnStood = false
   p.stopSeen = false
   p.notify = false
 }
@@ -441,35 +479,128 @@ export const notePauseTurn = (p: Pause, e: { agentId?: unknown; text?: unknown }
   p.notify = typeof e.text === 'string' && (e.text.trim() === QUIET_TEXT || e.text.trim() === NOTIFY_TEXT)
 }
 
-// The main thread's busy or waiting word, read before it clears the flag (paused: whether the flag is true now)
-export const notePauseWord = (p: Pause, word: Word, paused: boolean): void => {
+// The main thread's busy or waiting word, read before it clears the flags (paused, done, turn: whether each is true now)
+export const notePauseWord = (p: Pause, word: Word, paused: boolean, done = false, turn = false): void => {
   if (word !== 'idle' && paused) p.stood = true
+  if (word !== 'idle' && done) p.doneStood = true
+  if (word !== 'idle' && turn) p.turnStood = true
 }
 
 // Whether the last task table of a reply (the shape tasksOf takes) has a row still open: its State starts with "next" or holds
 // "in progress", Markdown marks aside. Every row is read, with no limit on their number. Null when the text holds no such table.
 // Only this yes, no or none is kept, never a word of the reply.
-export const openRowsOf = (text: unknown): boolean | null => {
+export const openRowsOf = (text: unknown): boolean | null => lastStates(text)?.some(s => /^[\s*_`]*next\b|in progress/i.test(s)) ?? null
+
+// The State cells of the last task table of a text, null when it holds none
+const lastStates = (text: unknown): string[] | null => {
   if (typeof text !== 'string') return null
   const lines = text.split('\n').map(l => l.trim())
-  let open: boolean | null = null
+  let states: string[] | null = null
   for (let i = 0; i + 1 < lines.length; i++) {
     if (!TASKS_HEADER.test(lines[i]!) || !TASKS_SEPARATOR.test(lines[i + 1]!)) continue
     const rows: string[] = []
     for (let j = i + 2; j < lines.length && lines[j]!.startsWith('|'); j++) rows.push(lines[j]!)
     // A "|" inside a cell is written "\|"; the State is the third cell
-    if (rows.length > 0) open = rows.some(r => /^[\s*_`]*next\b|in progress/i.test(r.split(/(?<!\\)\|/)[3] ?? ''))
+    if (rows.length > 0) states = rows.map(r => r.split(/(?<!\\)\|/)[3] ?? '')
   }
-  return open
+  return states
 }
 
 // Paused at the main thread's Stop. prev: whether it stood before the turn; own: whether the turn is his; open: openRowsOf the
-// reply; stopStands: a stop from the phone stands. A table decides; with none, a turn of his ends it and any other keeps it.
-export const pausedAtStop = (prev: boolean, own: boolean, open: boolean | null, stopStands: boolean): boolean => stopStands || (open ?? (own ? false : prev))
+// reply; stopStands: a stop from the phone stands; finished: finishedOf the reply. A table decides; with none, a reply that says the
+// request is finished ends it whoever began the turn, and so does a turn of his; any other keeps it.
+export const pausedAtStop = (prev: boolean, own: boolean, open: boolean | null, stopStands: boolean, finished: boolean | null = null): boolean =>
+  stopStands || (open ?? (finished === true || own ? false : prev))
 
 // Paused at the end of a main turn that had no Stop: yes (an Esc, a stop from the phone), but for an API error or a refusal, where
 // only a phone stop that stands keeps it
 export const pausedAtNoStop = (reason: unknown, stopStands: boolean): boolean => stopStands || (reason !== 'error' && reason !== 'refusal')
+
+// ---------------------------------------------------------------- done
+
+// "Outcome: done", "1. **Outcome:** done.", "**1. Outcome: done.**": the words after a line's leading Outcome, Markdown marks aside
+const OUTCOME = /^[\s#>*_-]*(?:\d+\.\s*)?outcome\s*:\s*(.*)$/i
+// "Progress: 8/8 tasks (100%)", or a percentage first: "100% (8/8 tasks)"
+const PROGRESS = /(?:\bprogress:\s*|\b\d+%\s*\()(\d+)\s*\/\s*(\d+)\s+tasks?\b/i
+
+// A text without its fenced code
+const unfenced = (text: string): string => text.replace(/```[\s\S]*?(?:```|$)/g, '')
+
+// Whether a reply says its request is finished: true by a mark that says so (an Outcome that begins "done", a last Progress line
+// with every task done, or a last task table whose every State begins "done" or "dropped"), false when any mark says something is
+// open (an Outcome that begins "partly" or "not", or "done" with an "in part" in its sentence; a Progress short of its total; a row
+// in any other State, "next" or "blocked" alike), null with no mark. An "except" or "but" beside "done" is open only when no
+// Progress and no table counts the tasks: with every task closed, what is left out is not this session's. Fenced code is not read.
+// Only this yes, no or none is kept, never a word of the reply.
+export const finishedOf = (text: unknown): boolean | null => {
+  if (typeof text !== 'string') return null
+  const plain = unfenced(text)
+  const states = lastStates(plain)
+  const said: boolean[] = states === null ? [] : [states.every(s => /^[\s*_`]*(?:done|dropped)\b/i.test(s) && !/in progress/i.test(s))]
+  let progress: boolean | null = null
+  let except = false
+  for (const line of plain.replace(/\*\*|__/g, '').split('\n')) {
+    const o = OUTCOME.exec(line)?.[1] ?? ''
+    if (/^(?:all\s+|both\s+)?done\b/i.test(o)) {
+      const sentence = o.split(/[.!?]\s/)[0] ?? ''
+      said.push(!/\b(?:in part|partly|partially)\b/i.test(sentence))
+      if (/\b(?:except|but|apart from|other than)\b/i.test(sentence)) except = true
+    } else if (/^(?:part|not\b)/i.test(o)) said.push(false)
+    const p = PROGRESS.exec(line)
+    if (p !== null && Number(p[2]) > 0) progress = Number(p[1]) === Number(p[2])
+  }
+  if (progress !== null) said.push(progress)
+  if (except && states === null && progress === null) said.push(false)
+  return said.length === 0 ? null : said.every(Boolean)
+}
+
+// Done at the main thread's Stop. prev: whether it stood before the turn; own: whether the turn is his; finished: finishedOf the
+// reply. A mark decides; with none, a turn of his ends it and any other keeps it.
+export const doneAtStop = (prev: boolean, own: boolean, finished: boolean | null): boolean => finished ?? (own ? false : prev)
+
+// ---------------------------------------------------------------- your turn
+
+// What a State cell says when its task waits for the user to do something: "waits on you", "waiting for your print", "needs you",
+// "blocked on your run", "your go needed", "on your word", "not without your go", "your step", "your part", "(you)",
+// "until you decide", "after you run it", "after your restart"
+const YOUR_TURN = new RegExp(
+  [
+    '\\bwait(?:s|ing)?\\s+(?:on|for)\\s+your?\\b',
+    '\\bwaiting:\\s+your?\\b',
+    '\\bawait(?:s|ing)\\s+your?\\b',
+    '\\bneeds?\\s+your?\\b',
+    '\\bblocked\\s+(?:on|by)\\s+your?\\b',
+    '\\byour\\s+(?:go|word|ok|answer|choice|approval)\\s+(?:is\\s+)?needed\\b',
+    '(?:(?<!(?:ing|ed)\\s+)\\bon|\\bwithout)\\s+your\\s+["“`]?(?:word|go)\\b',
+    '\\byour\\s+(?:step|turn)\\b',
+    '\\(your\\s+part\\b',
+    '\\((?:you|yours)\\s*[),;:]',
+    '\\buntil\\s+your?\\b',
+  ].join('|'),
+  'i',
+)
+// Read only in a row that is not in progress: "next, after you run it", "next, to be sent on your go". In one in progress they say what
+// was done: "after your ruling", "merging on your go"
+const YOUR_TURN_NEXT = /\bafter\s+your?\b|\bon\s+your\s+["“`]?(?:word|go)\b/i
+// "paused at your word", "stopped on your word": the user halted it, so it is paused; "does not need you", "no longer waits on you":
+// it waits for nothing
+const NOT_WAITING = /\b(?:paused|stopped)\s+(?:at|on|by)\s+your\b|(?:\b(?:not|no longer|never)|n['’]t)\s+(?:need|wait|blocked)\w*\s+(?:(?:on|for|by)\s+)?your?\b/i
+
+// Whether a reply's last task table says its current task waits for the user: the rows in progress, or with none the first row still
+// open (not "done" or "dropped"). A later row that waits is not read: the session has work of its own before it. Null when the text
+// holds no such table outside fenced code. Only this yes, no or none is kept, never a word of the reply.
+export const yourTurnOf = (text: unknown): boolean | null => {
+  const states = typeof text === 'string' ? lastStates(unfenced(text)) : null
+  if (states === null) return null
+  const open = states.filter(s => !/^[\s*_`]*(?:done|dropped)\b/i.test(s))
+  const running = open.filter(s => /in progress/i.test(s))
+  return (running.length > 0 ? running : open.slice(0, 1)).some(s => (YOUR_TURN.test(s) || (running.length === 0 && YOUR_TURN_NEXT.test(s))) && !NOT_WAITING.test(s))
+}
+
+// Your turn at the main thread's Stop, with pausedAtStop's arguments; waits: yourTurnOf the reply. While a stop from the phone
+// stands the session is paused, not this. A table decides; with none, a finished reply or a turn of the user's ends it, any other keeps it.
+export const turnAtStop = (prev: boolean, own: boolean, waits: boolean | null, stopStands: boolean, finished: boolean | null = null): boolean =>
+  !stopStands && (waits ?? (finished === true || own ? false : prev))
 
 // ---------------------------------------------------------------- commands from the phone
 
@@ -855,6 +986,8 @@ export const buildUpdate = (
     ...(snap.handoff === true ? { handoff: true as const } : {}),
     ...(snap.background === true ? { background: true as const } : {}),
     ...(snap.paused === true ? { paused: true as const } : {}),
+    ...(snap.done === true ? { done: true as const } : {}),
+    ...(snap.your_turn === true ? { your_turn: true as const } : {}),
     ...(extra.step != null ? { step: extra.step } : {}),
     ...(extra.prompt != null ? { prompt: extra.prompt } : {}),
     ...(extra.hid != null ? { hid: extra.hid } : {}),
@@ -1018,7 +1151,7 @@ export const madeRequest = (rows: readonly { role: string; text: string }[] | { 
 // A clear also forgets that the conversation had a task table (tasksHad, left out: absent is false); the /usage-feed-tasks setting stays
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => {
   const { tasksHad: _had, ...kept } = snap
-  return { ...kept, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false, paused: false }
+  return { ...kept, main: `idle ${nowS}`, agents: {}, title: null, handoff: false, background: false, paused: false, done: false, your_turn: false }
 }
 
 // ---------------------------------------------------------------- what a waiting session asks, and where it runs

@@ -2,10 +2,10 @@
 
 A Claude Code mod that tells devTopBars (the paid macOS menu-bar app) how much of your Claude Code plan you have used
 and what each of your running sessions is doing. devTopBars shows the 5-hour and weekly limits and one bar per session,
-and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
+and a session's state: busy, ask (it waits for your answer; it can also be ask when another plugin's hook answers for you, below), idle, done (idle, and its last reply says your request is finished; an older devTopBars shows it as idle or wrap-up), busy-bg (its reply is done but a background shell command (a Monitor that watches a command or a WebSocket, started by the session, too), subagent,
 workflow or cloud session it started is still running, or it has a wake-up scheduled; Claude Code's own housekeeping tasks do not count), handoff (idle, and its last reply hands
-off to a new session), paused (idle, and either its last reply shows a task table with rows still open, or you pressed Esc or stopped it from your iPhone; a devTopBars that knows this state shows it white on a dark menu bar and black on a light one, an older one as idle or wrap-up), or wrap-up (idle and not paused, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
-to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff and paused). With devTopBars' switches on,
+off to a new session), your turn (idle, and the task its last reply is on waits for you to do something; an older devTopBars shows it as paused when that task is "next" or "in progress", else as idle), paused (idle, and either its last reply shows a task table with rows still open, or you pressed Esc or stopped it from your iPhone; a devTopBars that knows this state shows it white on a dark menu bar and black on a light one, an older one as idle or wrap-up), or wrap-up (idle, not paused and not done, past 250,000 tokens of context or 16 hours, and no handoff yet: a good time to ask it
+to prepare one; devTopBars decides that from the session's size, the mod sends only the handoff, paused, done and your turn). With devTopBars' switches on,
 it can also take your answer to a question, an Allow or a Deny for a tool, a handoff or a command from your iPhone (below).
 
 usage-feed is made by Halfmarble LLC and is not affiliated with, sponsored by or endorsed by Anthropic. Claude and
@@ -43,7 +43,7 @@ Only to devTopBars, on your Mac, through a Unix socket inside devTopBars' own fo
 It sends only to the app on this Mac and writes nothing to disk itself. If you turn on the app's switch to send sessions to
 your iPhone, the app sends each session's name, project, model, effort, state and its agents' states, where it runs
 (Terminal or the desktop app), its Terminal tab position and whether its tab is the one in front, its context, cost, duration and prompt-cache figures, your
-usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), to your own iCloud.
+usage limits, the name of the tool each session is using with one word about it (a program's, a file's, an agent's, a skill's or a tool server's name), the time since your prompt, a percentage the session has stated, and each waiting question with its options, or the name of the tool it asks to run (and, while "Allow or deny tools from your iPhone" is on, a request's whole command or input and its folder, below), and the session's task table (below), to your own iCloud.
 When devTopBars is not running the mod's attempt is
 refused at once and costs next to nothing.
 
@@ -67,10 +67,15 @@ For each session, about every 10 seconds and at each change:
   one included), or a prompt to start, use, paste, copy or queued (Claude Code's own input prompt, as in "Paste this at
   the prompt", does not count), and names no Terminal tab unless it names a new, fresh or next session in a folder,
   and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh; or, in a session where the line described under "A
-  handoff started from your iPhone" (below) was printed, a reply that says to type `/clear` and then `go`, and
+  handoff started from your iPhone" (below) was printed, a reply that says to type `/clear` and then `go`; or, in a session where that hook
+  queued a handoff for any folder, a reply that says to type `claude go` or `claude "go <task>"`, and
   whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
   (`background`; only yes or no is sent, nothing of the work itself), and whether the session stopped before your
-  request was done (`paused`; only yes is sent, nothing of the reply; "Paused", below);
+  request was done (`paused`; only yes is sent, nothing of the reply; "Paused", below), and whether the last reply says the request is
+  finished (`done`; only yes is sent, nothing of the reply): a line that begins "Outcome: done", a last "Progress: 8/8
+  tasks" line with every task done, or a last task table whose every row begins "done" or "dropped", and no such mark that says something is
+  still open ("done, except ..." or "done, but ..." is open only when no Progress line or table counts the tasks). Your next message ends it; a turn another session or a background task started keeps it unless its reply
+  has a mark of its own; and whether the task its last reply is on waits for you (`your_turn`; only yes is sent, nothing of the reply; "Your turn", below);
 - whether the session is interactive (a `claude -p` run is not; a background session that Claude Code's daemon
   runs is, and the mod tells one from `CLAUDE_CODE_SESSION_KIND` being `bg`);
 - where the session runs (`surface`): `terminal`, `desktop` (the Claude desktop app) or `daemon` (a
@@ -116,7 +121,7 @@ It sends no prompt text, no transcript and no file contents; the one piece of a 
 its options, or the name of the tool it asks to run, and clears them once you answer, or, for a tool you allow, once that
 tool has finished. It sends a question and its options, or a tool's name, as soon as Claude Code asks for your answer or
 your permission, so when another plugin's hook answers that request for you, they can be sent too, until one of that
-session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for three things only, whether it gives a new session's prompt, whether it says to type `/clear` and then `go`, and, since 1.24.0, whether its last task table has a row still open ("Paused", below), and keeps only the yes or no of each (for the table also that there is none), nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for one line, "To load it in this terminal: `/clear`, then `go`.", standing on a line of its own, and keeps only whether it was there, never the output. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
+session's or subagent's tools finishes or its turn ends. It reads Claude's last reply when a turn ends for six things only: whether it gives a new session's prompt; whether it says to type `/clear` and then `go`; since 1.28.0, whether it says to type `claude go` or `claude "go <task>"`; since 1.24.0, whether its last task table has a row still open ("Paused", below); and, since 1.28.0, whether an Outcome line, its last Progress line or that table says the request is finished or still open; and, since 1.29.0, whether that table says its current task waits for you ("Your turn", below). It keeps only the yes or no of each (for the last three also that there is none), nothing of the reply's text. While the app asks, it also reads each reply for a line that starts with a percentage and a count, or with the word "Progress" and holds a count and a percentage, and keeps that number only. While the app asks, it also reads, for the same kind of line, the whole command of a Bash call the main session makes when that command is only `echo '<line>'` or `echo "<line>"` on one line, and keeps that number only (since 1.19.0). While an app asks for it (`"tasks":1`), it also keeps the last task table a reply holds, the `| # | Task | State | Time left ... |` table and its Progress line, at most 40 rows and 4,000 characters, and sends that text with each update; devTopBars saves it encrypted to your own iCloud ("The task table", below). Since 1.20.0 it also reads, while an app asks, the whole command of a Bash call the main session makes when that command is only `echo '<text>'` or `echo "<text>"`, the text over several lines, at most 8,000 characters in all: from it, it keeps only the task table, as from a reply, and the percentage of that table's Progress line, nothing else of the command. When such a call raises a permission question, the whole command goes to your iPhone as the question's text, as it does for any Bash call. It reads the output of each Bash call the main session makes for two lines, each standing on a line of its own: "To load it in this terminal: `/clear`, then `go`." and, since 1.28.0, "queued <path>.md (<n> characters)"; it keeps only whether each was there, never the output or the path. When you type `/usage-feed-tasks on`, it reads the conversation's messages once, only to tell whether the conversation has made a request yet (a reply of Claude's, or a message that is not a local command's), and keeps nothing of them, not even that answer (since 1.20.0). When a session ends it sends one message saying so.
 
 ### The current step and the time spent
 
@@ -172,8 +177,8 @@ One case differs: while the mod waits for your answer from your iPhone (below), 
 or no answer does not shorten the next one: for as long as the waiting lasts, that devTopBars still gets the question
 whole.
 
-A message that is still over its limit is shortened in this order, until it fits: the tab titles are left out; the
-subagents' questions are cut to 300 code units; the subagents' asks are left out; the main session's questions are cut to
+A message that is still over its limit is shortened in this order, until it fits: the task table is left out; the tab
+titles are left out; the subagents' questions are cut to 300 code units; the subagents' asks are left out; the main session's questions are cut to
 one shared length, the longest that fits; last, its questions are sent empty. A permission's tool name is never cut
 beyond its 80 characters. The text of a tool request that can be answered from your iPhone is never cut either: where
 the message is still over its limit without the subagents' asks, that text, its folder and its id are left out together
@@ -223,7 +228,8 @@ finds a window again:
 "tabs": {"read_at": 1792700000, "windows": [[{"n": "alpha:fix_parser", "f": "alpha"}]], "empty": true}
 ```
 
-When a read fails, `tabs` says so instead of windows, and the next reads come every 30 seconds until one works:
+When a read fails, `tabs` says so instead of windows; after a refusal or a timeout, the next reads come every 30 seconds
+until one works:
 
 ```
 "tabs": {"read_at": 1792700000, "refused": "accessibility"}
@@ -523,7 +529,7 @@ answers are `{"allow":true}` and `{"allow":false}`.
   Progress line (its `**` marks kept) if one stands within 12 lines above the table, the header, the separator and the
   rows, joined by `\n`: at most 40 body rows (past that, rows 1-39 and a row `| … | <n> more rows | | |`) and 4,000
   UTF-16 units, whole rows dropped from the end. A `\r` is removed, a tab becomes a space, and every other control or
-  invisible character but the newline is removed. `at` is when the table was read. It is kept after the session comes
+  invisible character but the newline, and any right-to-left text, is removed. `at` is when the table was read. It is kept after the session comes
   to rest, replaced by a later table, and forgotten by a clear or the session's end. A table in a subagent's reply is not
   read. When a body is over its limit, `tasks` is the first thing left out.
 - **Whether it is on** (since 1.21.0): until the conversation has had a table, the same app is also sent
@@ -583,7 +589,7 @@ The mod sends `paused` with an idle session whose last request is not done:
   refusal is not paused.
 
 A turn you did not start (another session's message, a background task's notice) and one begun by Notify ON or OFF on your
-iPhone keep what stood before when their reply shows no such table. After a stop from your iPhone the session stays
+iPhone keep what stood before when their reply shows no such table and does not say the request is finished (since 1.28.0). After a stop from your iPhone the session stays
 paused until you press Continue, type or send a prompt, or clear it, whatever its replies say meanwhile. A prompt that a
 hook drops ends neither paused nor such a stop. Known gaps: Notify tapped while another session's message is being answered counts as a
 prompt of yours, and so paused is lost; so does a scheduled task's or a `/loop`'s own prompt; a Stop hook that continues a turn you did not start makes that turn read as yours; Esc pressed after a Stop hook continued a turn, before a tool of the main thread has ended or asked your permission in the continued part, can show idle; Esc pressed while an
@@ -591,8 +597,23 @@ earlier turn's background work still runs shows paused, not that work; a prompt 
 runs leaves the session busy until its next turn; and a hook slow enough to drop a prompt only after the turn it was
 typed in has ended, or after your next prompt entered, can leave paused wrong until your next prompt.
 
+### Your turn
+
+The mod sends `your_turn` with an idle session that waits for you to do something and report back. It reads the last task
+table of the last reply: the State of the rows that hold "in progress", or, with none, of the first row that does not start with
+"done" or "dropped". It is your turn when that State says so in words such as "waits on you", "waiting for your print", "needs
+you", "blocked on your run", "on your word", "your step" or "until you decide". A row you had paused or stopped does not count,
+nor does a later row that waits for you, nor a reply that says it with no such table, or with one in fenced code. Your next message ends it; a turn you did
+not start keeps it, unless its reply has a table or says the request is finished. A stop from your iPhone, or Esc, shows paused.
+
 ## Changes
 
+- **1.29.0**: a session whose current task waits for you is sent as your turn (`state.your_turn`), beside paused when that task is "next" or "in progress". A full
+  count written after a percentage ("100% (6/6 tasks)") now counts as finished, as "Progress: 6/6 tasks" does.
+- **1.28.0**: a session whose last reply says its request is finished is sent as done (`state.done`). A handoff is
+  recognised in more wordings ("type `/clear` here then `go`", "`/clear` and `go`", "then type `go`", bold ones), and one
+  queued for another folder is sent as a handoff too, with no id. Queuing one for another folder after one for this
+  terminal ends the iPhone's button for the first, which `go` would no longer load.
 - **1.27.0**: when macOS stops giving Terminal's windows after a good reading, the mod says so (`"empty": true` beside the
   last windows, above), so that devTopBars can say that Terminal's tabs could not be read. The read also asks System
   Events whether Terminal is the app in front.

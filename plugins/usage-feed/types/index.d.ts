@@ -26,6 +26,12 @@ export type UsageFeedSnap = {
   // Whether the session is paused: its last turn ended with task-table rows still open, or with no Stop (an Esc, a stop from
   // the iPhone), or a stop from the iPhone stands (pausedAtStop); absent in snapshots saved by 1.22.2 and earlier, read as false
   paused?: boolean
+  // Whether the session's last reply says its request is finished (doneAtStop); absent in snapshots saved by 1.27.0 and
+  // earlier, read as false
+  done?: boolean
+  // Whether the session's last reply says its current task waits for the user (turnAtStop); absent in snapshots saved by 1.28.0
+  // and earlier, read as false
+  your_turn?: boolean
   // Each limit window's figure with the time the mod first saw it (nextReadings), so that a reload of the mod keeps the
   // times; absent in snapshots saved by 1.11.0 and earlier and before a session's first update, read as no readings yet
   readings?: Readings
