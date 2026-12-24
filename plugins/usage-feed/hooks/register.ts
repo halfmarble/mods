@@ -56,7 +56,7 @@ import {
   answerableAsk,
   answersFrom,
   applyBackground,
-  applyDone, applyTurn,
+  applyDone, applyTurn, applyStanding, standingOf, STAND_ROWS, RESUME_WAIT_MS, RESUME_ROUNDS,
   applyHandoff,
   applyWord,
   undoPrompt,
@@ -660,6 +660,28 @@ const pause = ($: EngineInterface, ms: number): Promise<void> =>
   new Promise<void>(resolve => {
     $.clock.after(ms, () => resolve())
   })
+
+// The state the conversation was left in (standingOf), put in where the session has none (applyStanding)
+const putStanding = async ($: EngineInterface, ctx: Ctx): Promise<boolean> => {
+  const at = standingOf(await $.session.messages({ as: 'api', last: STAND_ROWS }).catch(() => ({ deny: 'unread' })))
+  return update($, ctx, (snap, nowS) => applyStanding(snap, at, nowS))
+}
+
+// A /resume typed in a running session: session.end and classic.SessionStart both come while the rows are still the old
+// conversation's, so they are read once the session's id is no longer the old one's
+const putResumed = async ($: EngineInterface, ctx: Ctx, oldId: string): Promise<void> => {
+  try {
+    for (let i = 0; i < RESUME_ROUNDS; i++) {
+      await pause($, RESUME_WAIT_MS)
+      if (ctx.closed) return
+      if ((await $.session.id()) === oldId) continue
+      if (await putStanding($, ctx)) kick($, ctx)
+      return
+    }
+  } catch {
+    // the session then shows idle until its next reply
+  }
+}
 
 // A stop's act, after its serial section (runCommand). A guard goes up first (noteTurnStart): until STOP_TEXT's own turn starts,
 // or its submit settles, or a prompt of his own comes (noteCmdPrompt), every main turn that starts with other text is aborted:
@@ -1309,6 +1331,7 @@ export const register: Register = (on, options) => {
       // (scriptedRun) and it has never set the flag
       if (tasksDefault && ctx.tasksCmd && !scriptedRun(e.isInteractive, await $.env.get('CLAUDE_CODE_ENTRYPOINT')))
         await update($, ctx, applyTasksDefault)
+      if (e.isInteractive) await putStanding($, ctx)
       ensureTimer($, ctx)
       kick($, ctx)
     } catch {
@@ -1758,6 +1781,7 @@ export const register: Register = (on, options) => {
       if (clearing) {
         await update($, ctx, (s, nowS) => afterClear(s, nowS))
         kickCmds($, ctx)
+        if (e.reason === 'resume') void putResumed($, ctx, e.sessionId)
       }
     } catch {
       // the app drops a session whose process has gone

@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.29.0'
+export const MOD_VERSION = '1.30.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -1147,6 +1147,143 @@ const LOCAL_COMMAND_ROW = /^\s*<(command-name|command-message|command-args|local
 // first request: each then sends the block one more time, never not at all.
 export const madeRequest = (rows: readonly { role: string; text: string }[] | { deny: string }): boolean =>
   !Array.isArray(rows) || rows.some(r => r.role === 'assistant' || !LOCAL_COMMAND_ROW.test(r.text))
+
+// ---------------------------------------------------------------- the state a restarted or resumed conversation is in
+
+// How many of the newest messages are read for it
+export const STAND_ROWS = 200
+// After a /resume typed in a running session: how long between looks for its new id, and how many
+export const RESUME_WAIT_MS = 500
+export const RESUME_ROUNDS = 20
+// The conversation in the form the next request is built from (`$.session.messages({ as: "api" })`). The plain rows leave out what
+// another session, or a subagent's end, wrote; this form holds it. Only these fields are read
+export type StandBlock = { type: string; text?: unknown; id?: unknown; name?: unknown; tool_use_id?: unknown; content?: unknown }
+export type StandMessage = { role: string; content: readonly StandBlock[] }
+// A text another session's or agent's message or a task's notice wrote. No origin comes with it (Row's, for a turn seen
+// live), so its first words tell
+const FOREIGN_TEXT = /^\s*(?:Another Claude session sent a message\b|<cross-session-message\b|<agent-message\b|<task-notification>|\[SYSTEM NOTIFICATION\b)/
+// The engine's wrapper: around a notice, a message or a prompt that came in the middle of a turn, or its own reminders
+const REMINDER = /^\s*<system-reminder\b[^>]*>/
+const HIS_IN_TURN = /^\s*The user sent\b/
+// The summary a compaction leaves in place of what came before it
+const SUMMARY_TEXT = /^\s*This session is being continued from a previous conversation\b/
+// What an Esc or an abort leaves
+const INTERRUPTED_TEXT = /^\s*\[Request interrupted by user\b/
+// A slash command as it was typed ("/restart"): no request until something replies. A path is not one
+const SLASH_TEXT = /^\s*\/[a-z][\w:-]*(?:\s|$)/i
+// What no one typed: `/context`'s answer, the size of an image a tool read, and what /usage-feed-tasks sends the model (its
+// notes above, and the prompt of prompt.ts by its first words, so that an earlier version's is known too)
+const NOT_TYPED =
+  /^\s*(?:## Context Usage\b|\[Image: (?:original|source)\b|The task table (?:is on|prompt is off): from now on,|When a task of mine has more than three steps, or will take more than a few minutes,)/
+// The reply the engine puts after a turn that was cut before its reply, when the conversation is resumed
+const NO_REPLY = 'No response requested.'
+
+export type Standing = { handoff: boolean; paused: boolean; done: boolean; your_turn: boolean }
+const NO_STANDING: Standing = { handoff: false, paused: false, done: false, your_turn: false }
+
+// A tool's result as text: a string, or its text blocks
+const resultText = (c: unknown): string =>
+  typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => (isObj(b) && typeof b.text === 'string' ? b.text : '')).join('\n') : ''
+
+// The state a conversation was left in, by the rules a Stop is read with: each turn's last reply in order, so that a turn another
+// session began, whose reply says nothing of the task, keeps what stood. A turn with no last reply (an Esc, or a process that
+// ended in the middle of it) is paused, and so is one a stop from the phone ended; a message or notice that nothing answered is no
+// turn. A compaction's summary says nothing: idle, but for the replies kept after it. Null when there is no request, or it cannot
+// be read: the session then has no state, as a new one has none. Only these four yes or nos are kept, never a word of a message.
+export const standingOf = (messages: readonly StandMessage[] | { deny: string }): Standing | null => {
+  if (!Array.isArray(messages)) return null
+  let at: Standing | null = null
+  let queued: 'here' | 'elsewhere' | null = null
+  const tools = new Map<unknown, unknown>()
+  // The turn being read: whether a text of the user's is in it, whether anything answered, whether the phone's stop began it, and
+  // its last reply, null while it has none
+  let turn: { own: boolean; began: boolean; stop: boolean; reply: string | null } | null = null
+  const end = (): void => {
+    if (turn === null) return
+    const was = at ?? NO_STANDING
+    const { own, began, stop, reply } = turn
+    turn = null
+    if (!own && !began) return
+    if (reply === null) {
+      at = { ...NO_STANDING, paused: true }
+      return
+    }
+    const finished = finishedOf(reply)
+    at = {
+      handoff: isHandoff(reply) || (queued === 'here' && isGoHandoff(reply)) || (queued !== null && isClaudeGoHandoff(reply)) || (was.handoff && !own),
+      paused: pausedAtStop(was.paused, own, openRowsOf(reply), stop, finished),
+      done: doneAtStop(was.done, own, finished),
+      your_turn: turnAtStop(was.your_turn, own, yourTurnOf(reply), stop, finished),
+    }
+  }
+  // A text that begins a turn, or comes in the one that runs
+  const begin = (own: boolean, stop = false): void => {
+    if (turn !== null && turn.reply === null) {
+      turn.own ||= own
+      turn.stop ||= stop
+    } else {
+      end()
+      turn = { own, began: false, stop, reply: null }
+    }
+  }
+  const readUserText = (raw: string): void => {
+    const wrapped = REMINDER.test(raw)
+    const text = raw.replace(REMINDER, '')
+    if (FOREIGN_TEXT.test(text)) begin(false)
+    else if (wrapped) {
+      if (HIS_IN_TURN.test(text)) begin(true)
+    } else if (SUMMARY_TEXT.test(text)) {
+      turn = null
+      at = NO_STANDING
+    } else if (INTERRUPTED_TEXT.test(text)) {
+      turn = { own: true, began: true, stop: false, reply: null }
+      end()
+    } else if (SLASH_TEXT.test(text) || LOCAL_COMMAND_ROW.test(text)) {
+      // The turn before it is over; a reply to it is a turn of his
+      if (turn === null || turn.reply !== null) end()
+    } else if (text.trim() === STOP_TEXT) begin(true, true)
+    else if (text.trim() === QUIET_TEXT || text.trim() === NOTIFY_TEXT) begin(false)
+    else if (text.trim() !== '' && !NOT_TYPED.test(text)) begin(true)
+  }
+  for (const m of messages as readonly StandMessage[]) {
+    if (m.role !== 'assistant') {
+      for (const b of m.content) {
+        if (b.type === 'tool_result') {
+          queued = queuedMark({ tool_name: tools.get(b.tool_use_id), tool_response: { stdout: resultText(b.content) } }) ?? queued
+          if (turn !== null) (turn as { reply: string | null }).reply = null
+        } else if (b.type === 'text' && typeof b.text === 'string') readUserText(b.text)
+      }
+      continue
+    }
+    const uses = m.content.filter(b => b.type === 'tool_use')
+    for (const b of uses) tools.set(b.id, b.name)
+    const text = m.content.map(b => (b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('')
+    if (uses.length === 0 && text.trim() === NO_REPLY) {
+      // Claude itself answers a notice with these words too, at once: there they are a reply that says nothing. After a tool call
+      // they are the engine's, for a turn that was cut. After an Esc no turn is open
+      const open = turn as { own: boolean; began: boolean; reply: string | null } | null
+      if (open !== null && !open.own && !open.began) {
+        open.began = true
+        open.reply = text
+      }
+      continue
+    }
+    turn ??= { own: true, began: true, stop: false, reply: null }
+    turn.began = true
+    turn.reply = uses.length === 0 && text.trim() !== '' ? text : null
+  }
+  end()
+  return at
+}
+
+// The snapshot of a session that has said nothing since its process, or its conversation, was started or resumed: main idle, and
+// what standingOf read. Null (no change) when there is nothing to put back, or a turn or a reply has already set the state.
+export const applyStanding = (snap: UsageFeedSnap, at: Standing | null, nowS: number): UsageFeedSnap | null => {
+  if (at === null || (snap.main !== null && wordOf(snap.main) !== 'idle')) return null
+  if (snap.handoff === true || snap.paused === true || snap.done === true || snap.your_turn === true) return null
+  if (snap.main !== null && !at.handoff && !at.paused && !at.done && !at.your_turn) return null
+  return { ...snap, ...at, main: snap.main ?? `idle ${nowS}` }
+}
 
 // A clear also forgets that the conversation had a task table (tasksHad, left out: absent is false); the /usage-feed-tasks setting stays
 export const afterClear = (snap: UsageFeedSnap, nowS: number): UsageFeedSnap => {

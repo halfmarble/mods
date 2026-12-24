@@ -74,7 +74,7 @@ import {
   noteQueued,
   isClaudeGoHandoff,
   finishedOf,
-  doneAtStop, turnAtStop, yourTurnOf,
+  doneAtStop, turnAtStop, yourTurnOf, standingOf, STAND_ROWS, RESUME_WAIT_MS,
   handoffIdOf,
   handoffOffer,
   handAtStop,
@@ -410,7 +410,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.29.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.30.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -426,7 +426,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.29.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.30.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1174,7 +1174,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.29.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.30.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2294,7 +2294,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.29.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.30.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2335,7 +2335,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.29.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.30.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -5287,7 +5287,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.29.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.30.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5402,7 +5402,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.29.0')
+  expect(b.mod).toBe('1.30.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -7652,7 +7652,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.29.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.30.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7960,7 +7960,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.29.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.30.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -8081,7 +8081,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.29.0')
+  expect(cmdPost(w).mod).toBe('1.30.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -8098,7 +8098,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.29.0')
+  expect(b.mod).toBe('1.30.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -9366,6 +9366,9 @@ test('hook: the session section holds the prompt whenever the flag is on; /usage
   const noteOnly = { text: TASKS_ON_NOTE, context: [TASKS_ON_NOTE] }
   const withBlock = { text: TASKS_ON_NOTE, context: [TASKS_ON_NOTE, WHERE_ARE_YOU_PROMPT] }
   expect(registered).toEqual([{ name: 'usage-feed-tasks', description: "Show this session's task table on your iPhone: on or off", argumentHint: 'on | off' }])
+  // the read at the start, for the state a resumed conversation was left in
+  expect(reads).toEqual([{ as: 'api', last: STAND_ROWS }])
+  reads.length = 0
   expect(await ids()).toEqual(['base'])
   expect(await run('')).toMatchObject({ text: TASKS_USAGE })
   expect(await run('sideways')).toMatchObject({ text: TASKS_USAGE })
@@ -10268,4 +10271,188 @@ test('finishedOf: a full count behind a percentage counts too', () => {
   expect(finishedOf('Outcome: done, except the push.\n\n**100% (6/6 tasks).**')).toBe(true)
   expect(finishedOf('83% (5/6 tasks)')).toBe(false)
   expect(finishedOf('Coverage is 83% (5/6 files).')).toBe(null)
+})
+
+// ---------------------------------------------------------------- the state after a restart or a resume
+
+const u = (...texts: string[]) => ({ role: 'user', content: texts.map(text => ({ type: 'text', text })) })
+const a = (text: string) => ({ role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text }] })
+const call = (name = 'Read', id = 't1') => ({ role: 'assistant', content: [{ type: 'text', text: 'Reading.' }, { type: 'tool_use', id, name, input: {} }] })
+const res = (content: any = 'x', id = 't1') => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] })
+const waitsTable = '| # | Task | State | Time left (reasoned) |\n|---|---|---|---|\n| 1 | Print | in progress, waits on your print | 5 min |'
+const openTable = '| # | Task | State | Time left (reasoned) |\n|---|---|---|---|\n| 1 | A | done | — |\n| 2 | B | next | 5 min |'
+const peerText = 'Another Claude session sent a message:\n<cross-session-message from="x">main moved</cross-session-message>'
+const notice = '<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nx\n</system-reminder>'
+// What a /restart leaves after the last reply, as the engine lists it: one message, a text for each row
+const restarted = ['<local-command-caveat>Caveat</local-command-caveat>', '<command-name>/restart</command-name>', '<local-command-stdout>Session resumed</local-command-stdout>']
+const noReply = a('No response requested.')
+const none = { handoff: false, paused: false, done: false, your_turn: false }
+const isDone = { ...none, done: true }
+const isPaused = { ...none, paused: true }
+const isTurn = { ...none, paused: true, your_turn: true }
+
+test('standingOf: the last reply decides, what a /restart leaves after it changes nothing', () => {
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(...restarted)])).toEqual(isDone)
+  expect(standingOf([u('Go'), a(waitsTable), u(...restarted)])).toEqual(isTurn)
+  expect(standingOf([u('Go'), a(openTable)])).toEqual(isPaused)
+  expect(standingOf([u('Go'), a('Start a new session with:\n\n```\nDo it\n```\n')])).toEqual({ ...none, handoff: true })
+  expect(standingOf([u('Go'), a('Outcome: done.'), u('And why?'), a('Because.')])).toEqual(none)
+  // the engine's own reminders are no request
+  expect(standingOf([u('Go', '<system-reminder>Today is Thursday</system-reminder>'), a('Outcome: done.'), u('<system-reminder>A hook said x</system-reminder>')])).toEqual(isDone)
+  // the command as typed is no request, a path is one
+  expect(standingOf([u('Go'), a('Outcome: done.'), u('/restart')])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u('/etc/hosts is wrong')])).toEqual(isPaused)
+  // a reply to a `!` line is his turn, after a turn not his too; a line with no reply changes nothing
+  const bang = u('<bash-input>ls</bash-input>', '<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>')
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(notice), a('It ended.'), bang, a('One file.')])).toEqual(none)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(notice), a('It ended.'), bang])).toEqual(isDone)
+  // a skill he runs is a turn of his, after a turn not his too
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(notice), a('It ended.'), u('<command-message>rev</command-message>\n<command-name>/rev</command-name>', 'Base directory for this skill: x'), a('Reviewed.')])).toEqual(none)
+})
+
+test('standingOf: what no one typed is no request: /context, an image\'s size, the notes of /usage-feed-tasks', () => {
+  const context = ['<command-name>/context</command-name>', '<local-command-stdout>x</local-command-stdout>', '## Context Usage\n**Tokens:** 1k']
+  for (const t of [context, ['## Context Usage\nx'], ['<command-name>/usage-feed-tasks</command-name>', TASKS_ON_NOTE, `${WHERE_ARE_YOU_PROMPT}\n`], [TASKS_OFF_NOTE]]) {
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(...t, ...restarted)])).toEqual(isDone)
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(...t), noReply])).toEqual(isDone)
+    expect(standingOf([u(...t)])).toBe(null)
+    // what he typed after it still is
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(...t, 'More'), noReply])).toEqual(isPaused)
+  }
+  const image = { ...res(), content: [...res().content, { type: 'text', text: '[Image: original 3024x80, displayed at 2000x53.]' }] }
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(peerText), call(), image, a('Noted.')])).toEqual(isDone)
+})
+
+test('standingOf: no request, or a conversation that cannot be read, is no state', () => {
+  expect(standingOf([])).toBe(null)
+  expect(standingOf([u(...restarted)])).toBe(null)
+  expect(standingOf({ deny: 'unread' })).toBe(null)
+})
+
+test('standingOf: a turn another session, a subagent or a task began keeps what stood, unless its reply says otherwise', () => {
+  for (const text of [peerText, notice, '<task-notification>x</task-notification>', '<system-reminder id="1">\nAnother Claude session sent a message while you were working:\nx</system-reminder>', '<agent-message from="x">x</agent-message>']) {
+    expect(standingOf([u('Go'), a(waitsTable), u(text), a('Noted.'), u(text), a('Noted.'), u(...restarted)])).toEqual(isTurn)
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(text), call(), res(), a('Noted.')])).toEqual(isDone)
+    // one that nothing answered, or that Claude answered with these words, is no change
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(text, ...restarted)])).toEqual(isDone)
+    expect(standingOf([u('Go'), a('Outcome: done.'), u(text), noReply])).toEqual(isDone)
+  }
+  expect(standingOf([u('Go'), a(waitsTable), u(peerText), a('Outcome: done.')])).toEqual(isDone)
+  // his own text in that turn makes it his
+  expect(standingOf([u('Go'), a(waitsTable), u(peerText, 'What is it?'), a('A note.')])).toEqual(none)
+  expect(standingOf([u('Go'), a(waitsTable), u(peerText), call(), { ...res(), content: [...res().content, { type: 'text', text: '<system-reminder>\nThe user sent a new message while you were working:\nStop that</system-reminder>' }] }, a('Fine.')])).toEqual(none)
+})
+
+test('standingOf: a turn cut before its reply is paused, with the words the engine then puts there or without', () => {
+  for (const tail of [[], [noReply], [noReply, u(...restarted)]]) {
+    expect(standingOf([u('Go'), a('Outcome: done.'), u('More'), ...tail])).toEqual(isPaused)
+    expect(standingOf([u('Go'), call(), ...tail])).toEqual(isPaused)
+    expect(standingOf([u('Go'), call(), res(), ...tail])).toEqual(isPaused)
+    expect(standingOf([u('Go'), call(), { ...res(), content: [...res().content, { type: 'text', text: '[Request interrupted by user]' }] }, ...tail])).toEqual(isPaused)
+  }
+  expect(standingOf([u('Go'), call(), res(), a('Outcome: done.')])).toEqual(isDone)
+  // a turn a notice began, cut after a tool call
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(notice), call(), res(), noReply])).toEqual(isPaused)
+  // an Esc in a turn a notice began ends a handoff that stood
+  expect(standingOf([u('Go'), a('Start a new session with:\n\n```\nDo it\n```\n'), u(notice), call(), res(), u('[Request interrupted by user]')])).toEqual(isPaused)
+})
+
+test('standingOf: the prompts the phone sends: a stop is paused, the two on alerts keep what stood, continue is his', () => {
+  expect(standingOf([u('Go'), u(STOP_TEXT), a('Stopped.')])).toEqual(isPaused)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(QUIET_TEXT), a('I will not.')])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(NOTIFY_TEXT), a('I will.')])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u('continue'), a('There is nothing left.')])).toEqual(none)
+})
+
+test('standingOf: a compaction\'s summary is idle until a later reply', () => {
+  const summary = 'This session is being continued from a previous conversation that ran out of context. Outcome: done.'
+  expect(standingOf([u(summary)])).toEqual(none)
+  expect(standingOf([u(summary, ...restarted)])).toEqual(none)
+  expect(standingOf([u(summary), a('Outcome: done.')])).toEqual(isDone)
+  expect(standingOf([u(summary, 'Go'), a('Outcome: done.')])).toEqual(isDone)
+})
+
+test('standingOf: `/clear` then `go` is a handoff only after the hook\'s line for this terminal, `claude go` after either line', () => {
+  const go = a('Type `/clear`, then type `go`.')
+  const claudeGo = a('In a new terminal, type `claude go`.')
+  const elsewhere = 'queued /x/a.md (12 characters)'
+  expect(standingOf([u('Go'), go])?.handoff).toBe(false)
+  expect(standingOf([u('Go'), call('Bash'), res(HANDOFF_LINE), go])?.handoff).toBe(true)
+  expect(standingOf([u('Go'), call('Bash'), res([{ type: 'text', text: `ok\n${HANDOFF_LINE}\n` }]), go])?.handoff).toBe(true)
+  expect(standingOf([u('Go'), call('Read'), res(HANDOFF_LINE), go])?.handoff).toBe(false)
+  expect(standingOf([u('Go'), call('Bash'), res(elsewhere), go])?.handoff).toBe(false)
+  expect(standingOf([u('Go'), call('Bash'), res(elsewhere), claudeGo])?.handoff).toBe(true)
+  expect(standingOf([u('Go'), claudeGo])?.handoff).toBe(false)
+})
+
+test('hook: a session started from a conversation sends the state it was left in before any prompt; the next prompt is busy and its end decides again', async ($, on) => {
+  const w = wire(on)
+  const reads: any[] = []
+  on('session.messages', (_: any, e: any) => {
+    reads.push(e)
+    return { value: [u('Go'), a(waitsTable), u(...restarted)] }
+  })
+  await start($)
+  await w.clock.settle()
+  expect(reads).toEqual([{ as: 'api', last: STAND_ROWS }])
+  expect(w.saved).toMatchObject({ main: `idle ${NOW / 1000}`, paused: true, your_turn: true, done: false, handoff: false })
+  expect((await body($, w)).state).toMatchObject({ main: `idle ${NOW / 1000}`, your_turn: true })
+  await ($ as any).classic.UserPromptSubmit({ prompt: 'It fits', session_id: 'sess-1' })
+  await w.clock.settle()
+  expect(w.saved.main).toMatch(/^busy /)
+  await ($ as any).classic.Stop({ last_assistant_message: 'Outcome: done.', session_id: 'sess-1' })
+  await w.clock.settle()
+  expect(w.saved).toMatchObject({ done: true, paused: false, your_turn: false })
+})
+
+test('hook: a new session, a -p run, rows that are refused and a session that has a word already get nothing put back', async ($, on) => {
+  const w = wire(on)
+  let rows: any = []
+  on('session.messages', () => {
+    if (rows === null) throw new Error('no session is bound')
+    return { value: rows }
+  })
+  await start($)
+  await w.clock.settle()
+  expect(w.saved.main).toBe(null)
+  rows = null
+  await start($)
+  await w.clock.settle()
+  expect(w.saved.main).toBe(null)
+  rows = [u('Go'), a('Outcome: done.')]
+  await start($, false)
+  await w.clock.settle()
+  expect(w.saved.main).toBe(null)
+  await ($ as any).classic.UserPromptSubmit({ prompt: 'x', session_id: 'sess-1' })
+  await start($)
+  await w.clock.settle()
+  expect(w.saved.main).toMatch(/^busy /)
+  expect(w.saved.done).not.toBe(true)
+})
+
+test('hook: a /resume typed in a running session reads the new conversation once the session has its id, never the old one\'s rows; a clear reads nothing', async ($, on) => {
+  const w = wire(on)
+  const reads: any[] = []
+  on('session.messages', (_: any, e: any) => {
+    reads.push(e)
+    return { value: w.sessionId === 'sess-2' ? [u('Go'), a('Outcome: done.')] : [u('Go'), a(waitsTable)] }
+  })
+  await start($)
+  await w.clock.settle()
+  expect(w.saved.your_turn).toBe(true)
+  await ($ as any).session.end({ sessionId: 'sess-1', reason: 'resume', resume: { id: 'sess-1' } })
+  await ($ as any).classic.SessionStart({ source: 'resume', session_id: 'sess-2' })
+  await w.clock.advance(RESUME_WAIT_MS)
+  expect(reads).toHaveLength(1)
+  expect(w.saved).toMatchObject({ your_turn: false, done: false, main: expect.stringMatching(/^idle /) })
+  w.sessionId = 'sess-2'
+  await w.clock.advance(RESUME_WAIT_MS)
+  await w.clock.settle()
+  expect(reads).toHaveLength(2)
+  expect(w.saved).toMatchObject({ done: true, your_turn: false, paused: false })
+  await ($ as any).session.end({ sessionId: 'sess-2', reason: 'clear', resume: { id: 'sess-2' } })
+  w.sessionId = 'sess-3'
+  await w.clock.advance(5 * RESUME_WAIT_MS)
+  expect(reads).toHaveLength(2)
+  expect(w.saved).toMatchObject({ done: false, main: expect.stringMatching(/^idle /) })
 })
