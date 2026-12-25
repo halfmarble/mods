@@ -210,7 +210,9 @@ const backgroundStep = (flag: boolean): Step => snap => applyBackground(snap, fl
 
 // The main thread's Stop: the flag from the reply (handAtStop), which also makes a handoff's id where one is to be offered.
 // sessionId: read before the step, only where an id could be made, for the id's making. Run in the one-at-a-time section.
-const handStopStep = (ctx: Ctx, text: unknown, sessionId: string): Step => (snap, nowS) => handoffStep(handAtStop(ctx.hand, text, sessionId, nowS))(snap, nowS)
+// quiet: whether it was a Notify's turn, read before any await; whether done stood as doneStep, which comes after it, finds it.
+const handStopStep = (ctx: Ctx, text: unknown, sessionId: string, quiet: boolean): Step => (snap, nowS) =>
+  handoffStep(handAtStop(ctx.hand, text, sessionId, nowS, quiet, ctx.pause.doneStood || snap.done === true))(snap, nowS)
 
 // The main thread's busy or waiting word, read before the word step clears the flag: the handoff's notes (noteHandWord). It
 // changes nothing in the snapshot. A word of a subagent is not noted. The note that paused stood is made here too (notePauseWord).
@@ -1534,7 +1536,8 @@ export const register: Register = (on, options) => {
   on('classic.Stop', async ($, e, next) => {
     // Read before any await: the turn has had its Stop, and whose turn it is, which handStopStep's step empties. A Notify's own
     // turn is not his: it changes alerts, not the request.
-    const own = !turnNotHis(ctx.hand) && !ctx.pause.notify
+    const quiet = ctx.pause.notify
+    const own = !turnNotHis(ctx.hand) && !quiet
     if (agentOf(e) === undefined) ctx.pause.stopSeen = true
     // A new handoff's id is made over the session's id: read here, only where one could be made
     let handSession = ''
@@ -1548,7 +1551,7 @@ export const register: Register = (on, options) => {
       // Only the yes or no is kept; nothing of the reply, and nothing of the background work, is stored, logged or sent
       agentOf(e)
         ? () => null
-        : steps(wordStep(undefined, 'idle'), handStopStep(ctx, (e as { last_assistant_message?: unknown }).last_assistant_message, handSession), backgroundStep(hasBackground(e, ctx.monitorIds)),
+        : steps(wordStep(undefined, 'idle'), handStopStep(ctx, (e as { last_assistant_message?: unknown }).last_assistant_message, handSession, quiet), backgroundStep(hasBackground(e, ctx.monitorIds)),
           pausedStep(ctx, prev => pausedAtStop(prev, own, openRowsOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message))),
           doneStep(ctx, prev => doneAtStop(prev, own, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message))),
           turnStep(ctx, prev => turnAtStop(prev, own, yourTurnOf((e as { last_assistant_message?: unknown }).last_assistant_message), ctx.cmd.stopStands, finishedOf((e as { last_assistant_message?: unknown }).last_assistant_message)))),
@@ -1595,7 +1598,7 @@ export const register: Register = (on, options) => {
     // 2.1.353 and 2.1.356: on a normal end the Stop comes first). Read, and the handoff's note of the turn ended, before any await:
     // the row of a prompt that was queued comes right after this event.
     const noStop = !e.agentId && !ctx.pause.stopSeen
-    if (noStop) endHandTurn(ctx.hand)
+    if (noStop) endHandTurn(ctx.hand, ctx.pause.notify)
     // The main turn's id is let go and the command id replaced, before any await (noteTurnComplete); the send follows the word below
     try {
       noteTurnComplete(ctx.cmd, e)
@@ -1732,10 +1735,10 @@ export const register: Register = (on, options) => {
   } catch {
     // the engine does not know the event: the mod goes on without the step
   }
-  // The rows at the doors `prompt` and `delivery`, for the handoff's note of whose turn it is: only the door, the kind of origin
-  // and the agent id are read. A second registration, so that prompt-progress's is left as it is; an observer.
+  // The rows at the doors `prompt`, `delivery` and `command`, for the handoff's note of whose turn it is: only the door, the kind of origin,
+  // the agent id and whether a text of his asks for a handoff are read. A second registration, so that prompt-progress's is left as it is; an observer.
   try {
-    on('session.append', { door: ['prompt', 'delivery'] }, (_$, e, next) => {
+    on('session.append', { door: ['prompt', 'delivery', 'command'] }, (_$, e, next) => {
       try {
         noteHandRow(ctx.hand, e as unknown as Row)
       } catch {

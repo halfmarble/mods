@@ -78,6 +78,8 @@ import {
   handoffIdOf,
   handoffOffer,
   handAtStop,
+  asksHandoff,
+  endHandTurn,
   noteHandRow,
   noteHandWord,
   clearHand,
@@ -410,7 +412,7 @@ test('pure: the record and the end message', () => {
   expect('rate_limits' in r).toBe(false)
   const r2 = buildRecord({ ...base, usage: { ...base.usage, rateLimits: [{ kind: 'five_hour', percentUsed: 1 }, { kind: 'x', percentUsed: 2 }] } })
   expect(r2.rate_limits).toEqual({ five_hour: { used_percentage: 1, resets_at: null } })
-  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.30.0', session_id: 'sid' })
+  expect(buildEnd(3, 'sid')).toEqual({ v: 1, kind: 'end', seq: 3, mod: '1.31.0', session_id: 'sid' })
 })
 
 // ---------------------------------------------------------------- the hooks and the sender
@@ -426,7 +428,7 @@ test('start: the first update has main null and the whole record', async ($, on)
   expect(s.init.method).toBe('POST')
   expect(s.init.headers['content-type']).toBe('application/json')
   expect(Object.keys(s.body)).toEqual(['v', 'kind', 'seq', 'mod', 'reply_max', 'reads_tabs', 'can_update', 'interactive', 'record', 'state'])
-  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.30.0', interactive: true, state: { main: null, agents: {} } })
+  expect(s.body).toMatchObject({ v: 1, kind: 'update', seq: 1, mod: '1.31.0', interactive: true, state: { main: null, agents: {} } })
   expect(s.body.record).toEqual({
     v: 1,
     written_at: NOW / 1000,
@@ -1174,7 +1176,7 @@ test('tabs pure: reads_tabs and tabs in the update; tabs past 16,000 bytes are d
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('reads_tabs')
   expect(buildUpdate(snap, true, rec, 1)).not.toHaveProperty('tabs')
   const small = buildUpdate(snap, true, rec, 1, true, { read_at: 5, ...TABS })
-  expect(small).toMatchObject({ mod: '1.30.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
+  expect(small).toMatchObject({ mod: '1.31.0', reads_tabs: true, tabs: { read_at: 5, ...TABS } })
   expect(updateText(small)).toEqual({ text: JSON.stringify(small), droppedTabs: false })
   const big = buildUpdate(snap, true, rec, 1, true, {
     read_at: 5,
@@ -2294,7 +2296,7 @@ test('ask: a prompt that names no tool, after one that set an ask, leaves no ask
 
 test('ask pure: a question of 2,000 units is kept whole, one of 2,001 is cut to 1,999 and "…"; constants', () => {
   expect([ASK_QUESTION_MAX, ASK_QUESTION_LEGACY_MAX, ASK_LABEL_MAX]).toEqual([2000, 300, 80])
-  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.30.0'])
+  expect([BODY_MAX_BYTES_LEGACY, BODY_MAX_BYTES_FULL, MOD_VERSION]).toEqual([16_000, 64_000, '1.31.0'])
   expect(WIRE_LEGACY).toEqual({ questionMax: 300, bodyMax: 16_000 })
   expect(WIRE_FULL).toEqual({ questionMax: 2000, bodyMax: 64_000 })
   const one = (text: string) => {
@@ -2335,7 +2337,7 @@ test('ask pure: cutting at 2,000 and then at 300 is cutting at 300 (the asks are
 // the mod's version differs. A: a 305-unit question, a 90-unit label, a subagent's permission and tabs, whole. B: CJK
 // questions cut to 300 and tabs over the limit, tabs dropped. C: eight subagents' asks over the limit, dropped. D: an
 // emoji pair across the cut at 300 and a lone surrogate half.
-const V160 = (text: string) => text.replace('"mod":"1.30.0","reply_max":128', '"mod":"1.6.0"')
+const V160 = (text: string) => text.replace('"mod":"1.31.0","reply_max":128', '"mod":"1.6.0"')
 const LEGACY_A =
   '{"v":1,"kind":"update","seq":1,"mod":"1.6.0","reads_tabs":true,"can_update":true,"interactive":true,"surface":"terminal","record":{"v":1,"written_at":1700000000,"session_id":"s","session_name":null,"project":"x","model":{"id":"m"},"effort":{"level":null},"context_window":{"used_percentage":null,"context_window_size":1,"used_tokens":null},"cost":{"total_cost_usd":null,"total_duration_ms":0},"version":"v"},"state":{"main":"waiting 1","agents":{"a1":"waiting 1"},"ask":{"kind":"question","questions":[{"question":"Qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq…","options":["A","lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll…","C"],"multi":true},{"question":"Second?","options":["x","y"],"multi":false}]},"agent_asks":{"a1":{"kind":"permission","tool":"Bash"}}},"tabs":{"read_at":5,"windows":[[{"n":"one","f":"p"}]]}}'
 const legacyCase = (name: 'A' | 'B' | 'C' | 'D') => {
@@ -5287,7 +5289,7 @@ test('body: for an app that did not ask it is byte for byte the body of 1.9.0, b
     record: BODY_RECORD,
     state: { main: 'busy 4', agents: { a1: 'busy 5' }, ask: null, handoff: true, background: true },
   })
-  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.30.0","reply_max":128'))
+  expect(text).toBe(was190.replace('"mod":"1.9.0"', '"mod":"1.31.0","reply_max":128'))
   expect(text).not.toContain('"step"')
   expect(text).not.toContain('"prompt"')
 })
@@ -5402,7 +5404,7 @@ test('hook: an app that does not say steps gets a body with reply_max and nothin
   await opens($, 'tu1', 'Bash', { command: 'make' })
   const b = await body($, w)
   expect(b.reply_max).toBe(128)
-  expect(b.mod).toBe('1.30.0')
+  expect(b.mod).toBe('1.31.0')
   expect(Object.keys(b.state)).toEqual(['main', 'agents', 'ask'])
 })
 
@@ -6271,20 +6273,20 @@ test('handoff pure: the rows of a turn: peer, peer-send-message and task-notific
   for (const kind of ['peer', 'peer-send-message', 'task-notification']) {
     const h = emptyHand()
     noteHandRow(h, { door: 'prompt', origin: { kind } })
-    expect([kind, h.turn]).toEqual([kind, { foreign: true, own: false }])
+    expect([kind, h.turn]).toEqual([kind, { foreign: true, own: false, asked: false }])
     // the same kinds at the door delivery are neither foreign nor his
     const d = emptyHand()
     noteHandRow(d, { door: 'delivery', origin: { kind } })
-    expect([kind, d.turn]).toEqual([kind, { foreign: false, own: false }])
+    expect([kind, d.turn]).toEqual([kind, { foreign: false, own: false, asked: false }])
   }
   for (const kind of ['composer', 'bridge', 'sdk', 'plugin', 'scheduled-trigger', 'unclassified']) {
     const h = emptyHand()
     noteHandRow(h, { door: 'prompt', origin: { kind } })
-    expect([kind, h.turn]).toEqual([kind, { foreign: false, own: true }])
+    expect([kind, h.turn]).toEqual([kind, { foreign: false, own: true, asked: false }])
   }
   const c = emptyHand()
   noteHandRow(c, { door: 'delivery', origin: { kind: 'composer' } })
-  expect(c.turn).toEqual({ foreign: false, own: true })
+  expect(c.turn).toEqual({ foreign: false, own: true, asked: false })
   // a subagent's row, a row at another door, and a row with no kind note nothing
   const x = emptyHand()
   noteHandRow(x, { door: 'prompt', agentId: 'a1', origin: { kind: 'coordinator' } })
@@ -6294,7 +6296,7 @@ test('handoff pure: the rows of a turn: peer, peer-send-message and task-notific
   noteHandRow(x, { door: 'prompt', origin: {} })
   noteHandRow(x, { door: 'prompt' })
   noteHandRow(x, { door: 'prompt', origin: 'peer' })
-  expect(x.turn).toEqual({ foreign: false, own: false })
+  expect(x.turn).toEqual({ foreign: false, own: false, asked: false })
 })
 
 test('handoff pure: what ends a handoff and what puts it back, by the turn\'s rows', () => {
@@ -7652,7 +7654,7 @@ const acting = (s: CmdState): string[] => COMMAND_WORDS.filter(w => commandActio
 
 test('commands pure: the five words, their constants and the limits', () => {
   expect([...COMMAND_WORDS]).toEqual(['stop', 'continue', 'quiet', 'notify', 'remote'])
-  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.30.0', 2000, 5, '2.1.341'])
+  expect([MOD_VERSION, STOP_WAIT_MS, STOP_WAIT_ROUNDS, CC_MIN_COMMAND_VERSION]).toEqual(['1.31.0', 2000, 5, '2.1.341'])
   expect(STOP_TEXT).toBe(
     'Stop. Your last turn was interrupted, and a command it was running may still be running in the background. Stop any background command you started in that turn, then wait until I say continue. Do not start anything else.',
   )
@@ -7960,7 +7962,7 @@ test('commands pure: state.cid, state.cdone and state.cflags are the last keys o
   const none = buildUpdate(idle, true, recOf(), 6, true, null, null, { cid: null, cdone: null })
   expect(JSON.stringify(none)).toBe(JSON.stringify(buildUpdate(idle, true, recOf(), 6, true, null, null, {})))
   expect(['cid', 'cdone', 'cflags'].some(k => k in none.state)).toBe(false)
-  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.30.0')
+  expect(buildUpdate(idle, true, recOf(), 6, true, null, null, {}).mod).toBe('1.31.0')
 })
 
 // ---- the mod through the kit: a terminal session, an app that says "wait":true and "cmds":1, the app's GET /v1/wait held
@@ -8081,7 +8083,7 @@ test('commands hook: an app that says "cmds":1 gets an id of 16 hex digits, and 
   expect(HID_RE.test(st.cid ?? '')).toBe(true)
   expect([st.cdone, st.cflags]).toEqual([undefined, undefined])
   expect(Object.keys(st).slice(-1)).toEqual(['cid'])
-  expect(cmdPost(w).mod).toBe('1.30.0')
+  expect(cmdPost(w).mod).toBe('1.31.0')
   expect(w.waits.count()).toBe(1)
 })
 
@@ -8098,7 +8100,7 @@ test('commands hook: an app that does not say "cmds" gets a body that is the oth
   expect(HID_RE.test(a.state.cid)).toBe(true)
   expect([a.state.cdone, a.state.cflags]).toEqual([id, 10])
   expect(['cid', 'cdone', 'cflags'].some(k => k in b.state)).toBe(false)
-  expect(b.mod).toBe('1.30.0')
+  expect(b.mod).toBe('1.31.0')
   const { cid: _c, cdone: _d, cflags: _f, ...stateA } = a.state
   expect(JSON.stringify({ ...a, state: stateA })).toBe(JSON.stringify(b))
 })
@@ -10038,6 +10040,100 @@ test('a handoff queued for another folder: the flag with no id, and it ends the 
   for (const bad of ['Do not type `claude go` yet.', 'Ask claude to go on.', 'Run `claude go-fast`.', null]) expect([bad, isClaudeGoHandoff(bad)]).toEqual([bad, false])
 })
 
+test('a handoff queued for another folder counts until his next request: a later reminder of it is none', () => {
+  const reply = 'Outcome: partly done. The prompt is queued: run `claude go` in `/w/other`.'
+  const row = (h: Hand, kind: string, door = 'prompt') => noteHandRow(h, { door, origin: { kind } })
+  const queuedNow = (): Hand => {
+    const h = emptyHand()
+    row(h, 'composer')
+    noteQueued(h, 'elsewhere')
+    return h
+  }
+  // the request that queued it, also with a message of his after the queueing; then his next request
+  const h = queuedNow()
+  row(h, 'composer', 'delivery')
+  expect(stopOn(h, reply)).toBe(true)
+  row(h, 'composer')
+  expect(stopOn(h, reply)).toBe(false)
+  row(h, 'task-notification')
+  expect(stopOn(h, reply)).toBe(false)
+  // turns of another session or of a task, or one no row tells of, keep it
+  const k = queuedNow()
+  stopOn(k, reply)
+  row(k, 'task-notification')
+  expect(stopOn(k, reply)).toBe(true)
+  row(k, 'peer')
+  expect(stopOn(k, reply)).toBe(true)
+  expect(stopOn(k, reply)).toBe(true)
+  // his line inside a notice's turn is a request of his
+  row(k, 'task-notification')
+  row(k, 'composer', 'delivery')
+  expect(stopOn(k, reply)).toBe(false)
+  // one queued anew counts again
+  row(k, 'composer')
+  noteQueued(k, 'elsewhere')
+  expect(stopOn(k, reply)).toBe(true)
+  // a turn cut with no Stop: the one that queued it keeps it, a later one of his ends it
+  const c = queuedNow()
+  endHandTurn(c)
+  row(c, 'peer')
+  expect(stopOn(c, reply)).toBe(true)
+  row(c, 'composer')
+  endHandTurn(c)
+  row(c, 'peer')
+  expect(stopOn(c, reply)).toBe(false)
+  // the command alone in a block reminds of the one that is over; a prompt in a block hands off, and so does the command once queued anew
+  const block = (held: string) => `Outcome: partly done. In a new terminal in \`/w/other\`, start the session with:\n\n\`\`\`\n${held}\n\`\`\`\n`
+  const b = queuedNow()
+  expect(stopOn(b, block('claude go'))).toBe(true)
+  for (const held of ['claude go', 'claude "go a_task"', 'cd /w/other && claude go', 'cd /w/other\nclaude go']) {
+    row(b, 'composer')
+    expect([held, stopOn(b, block(held))]).toEqual([held, false])
+  }
+  for (const held of ['Go on with a_task.', 'claude go\nThen read NOTES.md']) {
+    row(b, 'composer')
+    expect([held, stopOn(b, block(held))]).toEqual([held, true])
+  }
+  row(b, 'composer')
+  noteQueued(b, 'elsewhere')
+  expect(stopOn(b, block('claude go'))).toBe(true)
+  expect(isHandoff(block('claude go'))).toBe(true)
+  // a slash command he typed is a request of his; the door's other rows are none, nor is a Notify's prompt
+  const s = queuedNow()
+  stopOn(s, reply)
+  row(s, 'system', 'command')
+  expect(stopOn(s, reply)).toBe(true)
+  row(s, 'plugin')
+  expect(handAtStop(s, reply, 's', 1, true)).toBe(true)
+  row(s, 'plugin')
+  endHandTurn(s, true)
+  expect(stopOn(s, reply)).toBe(true)
+  row(s, 'composer', 'command')
+  expect(stopOn(s, reply)).toBe(false)
+  // a done session's is for a new task, wherever it is queued: none, with no id, and a later reminder is none either
+  for (const mark of ['here', 'elsewhere'] as const) {
+    const d = emptyHand()
+    row(d, 'composer')
+    noteQueued(d, mark)
+    const says = `Outcome: done. Type \`/clear\`, then \`go\`, or run \`claude go\`. Or start a fresh session with:\n\n\`\`\`\nDo b_task.\n\`\`\`\n`
+    expect([mark, handAtStop(d, says, 's', 1, false, true), d.id]).toEqual([mark, false, null])
+    row(d, 'composer')
+    expect([mark, stopOn(d, 'Type `/clear`, then `go`, or run `claude go`.'), d.id]).toEqual([mark, false, null])
+    row(d, 'composer')
+    expect([mark, stopOn(d, block('claude go'))]).toEqual([mark, false])
+    row(d, 'composer')
+    noteQueued(d, mark)
+    expect([mark, stopOn(d, reply)]).toEqual([mark, true])
+  }
+  // one queued for this terminal is not touched
+  const t = emptyHand()
+  row(t, 'composer')
+  noteQueued(t, 'here')
+  stopOn(t, reply)
+  row(t, 'composer')
+  expect(stopOn(t, reply)).toBe(true)
+})
+
 test('finishedOf: a mark that says finished, any mark that says open, and none', () => {
   const table = (state: string) => `| # | Task | State | Time left (reasoned) |\n|---|---|---|---|\n| 1 | a | done | — |\n| 2 | b | ${state} | — |`
   const rows: [unknown, boolean | null][] = [
@@ -10133,6 +10229,100 @@ test('handoff hook: one queued for another folder sends the flag with no hid', a
   await ends($, w, 'T1', 'The prompt is queued: in a new terminal in `/w/other`, type `claude go`.')
   expect(await flags($, w)).toBe('idle handoff')
   expect('hid' in (await cmdState($, w))).toBe(false)
+})
+
+test('handoff hook: one queued for another folder, then his next request: its finished reply is done, though it names the handoff again', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  await begins($, w, 'T1', 'composer')
+  await tool($, { tool_response: { stdout: 'queued /h/1.md (900 characters)\nTo load it in a new terminal in /w/other: `claude go`.' } })
+  await ends($, w, 'T1', 'The prompt is queued: in a new terminal in `/w/other`, type `claude go`.')
+  await begins($, w, 'T2', 'task-notification')
+  await ends($, w, 'T2', 'The watcher ended. Type `claude go` in `/w/other`.')
+  expect(await flags($, w)).toBe('idle handoff')
+  await begins($, w, 'T3', 'composer')
+  await ends($, w, 'T3', '**Outcome:** Done.\n\nThe other one is already queued: run `claude go` in `/w/other`.')
+  expect(await flags($, w)).toBe('idle done')
+  await begins($, w, 'T4', 'composer')
+  await ends($, w, 'T4', '**Outcome:** Done.\n\nIn a new terminal in `/w/other`, start the session with:\n\n```\nclaude go\n```')
+  expect(await flags($, w)).toBe('idle done')
+})
+
+test('handoff hook: one queued for another folder: a slash command of his ends it, a Notify from the phone does not', async ($, on) => {
+  const w = cmdWire(on)
+  await cmdReady($, w)
+  const again = '**Outcome:** partly done. Already queued: run `claude go` in `/w/other`.'
+  await begins($, w, 'T1', 'composer')
+  await tool($, { tool_response: { stdout: 'queued /h/1.md (900 characters)' } })
+  await ends($, w, 'T1', again)
+  await begins($, w, 'T2', 'plugin', QUIET_TEXT)
+  await ends($, w, 'T2', again)
+  expect(await flags($, w)).toBe('idle handoff')
+  await append($, 'command', [{ type: 'text', text: '/a-command' }], { kind: 'composer' })
+  await turnStart($, 'T3', { text: '/a-command' })
+  await w.clock.settle()
+  await ends($, w, 'T3', again)
+  expect(await flags($, w)).toBe('idle')
+})
+
+test('handoff hook: one he asked for stays a handoff though its reply says done, until his next request; one a done session\'s next turn queued is none', async ($, on) => {
+  const w = cmdWire(on, { replyText: '{"wait":true,"cmds":1,"hand":1}' })
+  await cmdReady($, w)
+  const queue = () => tool($, { tool_response: { stdout: `queued /h/1.md (900 characters)\n${HANDOFF_LINE}` } })
+  const load = 'Type `/clear`, then `go`.'
+  await begins($, w, 'T1', 'composer', 'prep handoff')
+  await queue()
+  await stop($, { last_assistant_message: `**Outcome:** done. ${load}` })
+  await ends($, w, 'T1', `**Outcome:** done; the task itself is still at 5/9 and goes on there. ${load}`)
+  expect(await flags($, w)).toBe('idle handoff done')
+  expect((await cmdState($, w)).hid).toMatch(/^[0-9a-f]{16}$/)
+  await begins($, w, 'T2', 'task-notification')
+  await ends($, w, 'T2', '**Outcome:** done. The handoff is ready.')
+  expect(await flags($, w)).toBe('idle handoff done')
+  await begins($, w, 'T3', 'composer')
+  await ends($, w, 'T3', `**Outcome:** done. ${load}`)
+  expect(await flags($, w)).toBe('idle done')
+  // done stands: what another session's message, or his own ask, then queues is a new task
+  await begins($, w, 'T4', 'peer')
+  await queue()
+  await ends($, w, 'T4', `Start the next task fresh. ${load}`)
+  expect(await flags($, w)).toBe('idle done')
+  await begins($, w, 'T5', 'composer', 'prep handoff')
+  await queue()
+  await ends($, w, 'T5', `**Outcome:** done. ${load}`)
+  expect(await flags($, w)).toBe('idle done')
+})
+
+test('asksHandoff: a short message that asks for one or names a new session', () => {
+  for (const t of ['prep handoff', 'load new rules, prep for handoff', 'Write a hand-off', 'how do i continue in new session?', 'start a fresh session', 'handoff', 'i need you to create a handoff, so i can test it']) expect([t, asksHandoff(t)]).toEqual([t, true])
+  for (const t of ['continue', 'fix the session list', 'handoffs', 'why is the session "a:b" showing as "wrap-up" not "hand-off"?', 'session "a:b" shows handoff not done?', 'the new session is slow', `${'x'.repeat(200)} handoff`]) expect([t, asksHandoff(t)]).toEqual([t, false])
+})
+
+test('handoff hook: what a finished reply hands on is a new task: done, also at a later notice\'s reminder; an unfinished one is a handoff', async ($, on) => {
+  const w = cmdWire(on, { replyText: '{"wait":true,"cmds":1,"hand":1}' })
+  await cmdReady($, w)
+  const queue = () => tool($, { tool_response: { stdout: `queued /h/1.md (900 characters)\n${HANDOFF_LINE}` } })
+  const load = 'Type `/clear`, then `go`.'
+  await begins($, w, 'T1', 'composer')
+  await queue()
+  await ends($, w, 'T1', `**Outcome:** done. The next task is queued. ${load}`)
+  expect(await flags($, w)).toBe('idle done')
+  expect('hid' in (await cmdState($, w))).toBe(false)
+  await begins($, w, 'T2', 'task-notification')
+  await ends($, w, 'T2', `The watcher ended; nothing changes. ${load}`)
+  expect(await flags($, w)).toBe('idle done')
+  // the same terminal's next task, cut short: its rest goes on in a new session
+  await begins($, w, 'T3', 'composer')
+  await queue()
+  await ends($, w, 'T3', `**Outcome:** partly done. The rest goes on in a fresh session. ${load}`)
+  expect(await flags($, w)).toBe('idle handoff')
+  expect((await cmdState($, w)).hid).toMatch(/^[0-9a-f]{16}$/)
+  await begins($, w, 'T4', 'plugin', QUIET_TEXT)
+  await ends($, w, 'T4', 'Understood: no more notifications.')
+  expect(await flags($, w)).toBe('idle handoff')
+  await begins($, w, 'T5', 'plugin', NOTIFY_TEXT)
+  await ends($, w, 'T5', '**Outcome:** done, notifications are on.')
+  expect(await flags($, w)).toBe('idle handoff done')
 })
 
 test('done hook: open rows in his turn, then a finished reply with no table in a turn not his: done, not paused', async ($, on) => {
@@ -10321,6 +10511,8 @@ test('standingOf: what no one typed is no request: /context, an image\'s size, t
   }
   const image = { ...res(), content: [...res().content, { type: 'text', text: '[Image: original 3024x80, displayed at 2000x53.]' }] }
   expect(standingOf([u('Go'), a('Outcome: done.'), u(peerText), call(), image, a('Noted.')])).toEqual(isDone)
+  // what the engine asks after a reply with no text does not make another session's turn his
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(peerText), u('[Your previous response had no visible output. Please continue]'), a('Noted.')])).toEqual(isDone)
 })
 
 test('standingOf: no request, or a conversation that cannot be read, is no state', () => {
@@ -10383,6 +10575,35 @@ test('standingOf: `/clear` then `go` is a handoff only after the hook\'s line fo
   expect(standingOf([u('Go'), call('Bash'), res(elsewhere), go])?.handoff).toBe(false)
   expect(standingOf([u('Go'), call('Bash'), res(elsewhere), claudeGo])?.handoff).toBe(true)
   expect(standingOf([u('Go'), claudeGo])?.handoff).toBe(false)
+  // for another folder it counts until his next request, as at a Stop; for this terminal it stays
+  const again = a('Outcome: partly done. Already queued: run `claude go` in `/x`.')
+  const queuedOther = [u('Go'), call('Bash'), res(elsewhere), claudeGo]
+  expect(standingOf([...queuedOther, u('More'), again])?.handoff).toBe(false)
+  // what a finished reply hands on is a new task, wherever it is queued; the reminder after a notice leaves it done
+  const doneGo = a('Outcome: done. The next task is queued: type `/clear`, then `go`, or run `claude go`.')
+  for (const line of [HANDOFF_LINE, elsewhere]) {
+    const finished = [u('Go'), call('Bash'), res(line), doneGo]
+    expect(standingOf(finished)).toEqual(isDone)
+    expect(standingOf([...finished, u(notice), a('Nothing changed. Type `/clear`, then `go`, or run `claude go`.')])).toEqual(isDone)
+    expect(standingOf([...finished, u('More'), call('Bash'), res(line), again])?.handoff).toBe(true)
+  }
+  // one he asked for, his task unfinished, stays a handoff until his next request; one a done session then queues is none
+  const asked = [u('Go'), a('Outcome: partly done.'), u('prep handoff'), call('Bash'), res(HANDOFF_LINE), doneGo]
+  expect(standingOf(asked)).toEqual({ ...isDone, handoff: true })
+  expect(standingOf([...asked, u(notice), a('Outcome: done. The handoff is ready.')])?.handoff).toBe(true)
+  expect(standingOf([...asked, u('More'), doneGo])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u(notice), call('Bash'), res(HANDOFF_LINE), go])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done.'), u('prep handoff'), call('Bash'), res(HANDOFF_LINE), doneGo])).toEqual(isDone)
+  expect(standingOf([u('Go'), a('Outcome: done. Start the next session with:\n\n```\nDo b_task.\n```')])).toEqual(isDone)
+  const block = a('Outcome: partly done. In a new terminal in `/x`, start the session with:\n\n```\nclaude go\n```')
+  expect(standingOf([...queuedOther, block])?.handoff).toBe(true)
+  expect(standingOf([...queuedOther, u('More'), block])?.handoff).toBe(false)
+  expect(standingOf([...queuedOther, u('More'), call('Bash'), res(elsewhere), block])?.handoff).toBe(true)
+  expect(standingOf([...queuedOther, u(notice), again])?.handoff).toBe(true)
+  expect(standingOf([...queuedOther, u(notice), again, u('More'), again])?.handoff).toBe(false)
+  expect(standingOf([...queuedOther, u('More'), u('[Request interrupted by user]'), u(notice), again])?.handoff).toBe(false)
+  expect(standingOf([...queuedOther, u('More'), call('Bash'), res(elsewhere), claudeGo])?.handoff).toBe(true)
+  expect(standingOf([u('Go'), call('Bash'), res(HANDOFF_LINE), go, u('More'), again])?.handoff).toBe(true)
 })
 
 test('hook: a session started from a conversation sends the state it was left in before any prompt; the next prompt is busy and its end decides again', async ($, on) => {

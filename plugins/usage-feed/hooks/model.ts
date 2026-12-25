@@ -4,7 +4,7 @@ import type { Readings, UsageFeedSnap } from '../types'
 
 export const RELEASE_BUNDLE_ID = 'com.halfmarblellc.upmonitor'
 // Keep equal to "version" in .claude-plugin/plugin.json
-export const MOD_VERSION = '1.30.0'
+export const MOD_VERSION = '1.31.0'
 export const WIRE_VERSION = 1
 export const HEARTBEAT_MS = 10000
 export const SEND_TIMEOUT_MS = 2000
@@ -277,15 +277,20 @@ const NOT_HANDOFF = (line: string): boolean =>
     !/\b(?:new|fresh|next)\s+(?:\w+\s+){0,3}session\s+(?:in|from)\s+[`~/]/i.test(line)) ||
   /\bwithout\b[^.;:!?\n]*\bsession\b/i.test(line)
 
+// A block's text that is only `claude go` or `claude "go <task>"`, a `cd` before it allowed
+const LOAD_ONLY = /^\s*(?:cd\s[^\n;&|]+(?:&&|\n)\s*)?claude\s+(?:go|"go\s[^"\n]+")\s*$/i
 // A reply that hands off to a new session: a line ending in ":" right before a plain or text code block, the prompt to
 // start it with, that is WITH_START, or NAMES_SESSION or START_SESSION and not NOT_HANDOFF. A block in another language
 // ("Run it with:" before a bash block), or a line that names no new session ("It failed with:"), is not one.
-export const isHandoff = (text: unknown): boolean => {
+// `over` (a handoff for another folder is over, endElsewhere): a block that holds only the command that loads one (LOAD_ONLY) reminds of
+// it, and is not one either.
+export const isHandoff = (text: unknown, over = false): boolean => {
   if (typeof text !== 'string') return false
   const re = /^([^\n]*):[ \t]*\n(?:[ \t]*\n)*[ \t]*```(?:text|txt|plaintext)?[ \t]*\n/gim
   for (const m of text.matchAll(re)) {
     const line = m[1] ?? ''
     const read = line.replace(AT_PROMPT, ' ')
+    if (over && LOAD_ONLY.test(text.slice(m.index + m[0].length).split(/^[ \t]*```/m, 1)[0] ?? '')) continue
     if (WITH_START(line) || ((NAMES_SESSION.test(read) || START_SESSION.test(read)) && !NOT_HANDOFF(line))) return true
   }
   return false
@@ -343,6 +348,28 @@ export const noteQueued = (h: Hand, mark: 'here' | 'elsewhere' | null): void => 
   if (mark === null) return
   h.queued = mark === 'here'
   h.elsewhere = mark === 'elsewhere'
+  h.fresh = true
+  h.over = false
+}
+
+// A short message of the user's that asks for a handoff ("prep handoff", "how do i continue in new session?"). One that only
+// mentions a handoff ("why does it show handoff?"), or a long one, is none. Only this yes or no is kept, never the message
+const HANDOFF_ASKED =
+  /^\s*hand[\s-]?off\b|\b(?:prep\w*|write|create|make|do|queue|need|want|give|start|continue|open)\b[^.!?\n]*\b(?:hand[\s-]?off|(?:new|fresh|next|another)\s+(?:claude\s+)?(?:session|terminal))\b/i
+const ASKED_MAX = 200
+export const asksHandoff = (text: string): boolean => text.length <= ASKED_MAX && HANDOFF_ASKED.test(text)
+
+// The end of a main turn, with a Stop or without: a handoff queued for another folder in an earlier turn is over once a request of
+// the user's has come since; a turn another session or a task began keeps it, and so do the turn that queued it and a Notify's
+// (`quiet`: the mod's own prompt changes alerts, not the request)
+const endElsewhere = (h: Hand, quiet: boolean, stoodDone: boolean): void => {
+  if (h.elsewhere && h.turn.own && !h.fresh && !quiet) {
+    h.elsewhere = false
+    h.over = true
+  }
+  // Whether he asked for the one queued while his task was unfinished: decided in the turn that queues it, over with his next request
+  if (h.fresh || (h.turn.own && !quiet)) h.asked = h.fresh && h.turn.asked && !stoodDone
+  h.fresh = false
 }
 
 // A handoff id: 16 lowercase hex digits, FNV-1a 64 of the session, the time, a per-process counter and the word handoff, as an
@@ -351,20 +378,24 @@ export const handoffIdOf = (p: { sessionId: string; nowS: number; counter: numbe
   fnv1a64([p.sessionId, String(p.nowS), String(p.counter), 'handoff'].join('\x1f'))
 
 // What the mod keeps of a session's handoffs, in module memory only (never in $.state, never sent or logged but the id, in the
-// one body that offers it): id the id held; queued the mark (the hook's line was seen); elsewhere that the last handoff queued is for another folder; stood a note that a handoff stood
+// one body that offers it): id the id held; queued the mark (the hook's line was seen); elsewhere that the last handoff queued is for another folder and no later
+// request of the user's has ended it (endElsewhere); fresh that one was queued in the turn that runs; asked that he asked for the last one (asksHandoff) in the turn that queued it, his task unfinished; over that such a request, or a finished reply, ended the one queued and none was queued since; stood a note that a handoff stood
 // when a turn began, and whether it was a go-handoff; turn what the main thread's rows said since the last Stop (foreign:
-// another agent's or session's message or a task's notice began the turn; own: a row of any other kind); counter raised for
+// another agent's or session's message or a task's notice began the turn; own: a row of any other kind; asked: one of his asks for a handoff); counter raised for
 // every id made; running whether a runHandoff is in progress
 export type Hand = {
   id: string | null
   queued: boolean
   elsewhere: boolean
+  fresh: boolean
+  asked: boolean
+  over: boolean
   stood: { go: boolean } | null
-  turn: { foreign: boolean; own: boolean }
+  turn: { foreign: boolean; own: boolean; asked: boolean }
   counter: number
   running: boolean
 }
-export const emptyHand = (): Hand => ({ id: null, queued: false, elsewhere: false, stood: null, turn: { foreign: false, own: false }, counter: 0, running: false })
+export const emptyHand = (): Hand => ({ id: null, queued: false, elsewhere: false, fresh: false, asked: false, over: false, stood: null, turn: { foreign: false, own: false, asked: false }, counter: 0, running: false })
 
 // A clear or the session's end: everything goes but the counter (an id is never reused) and `running` (a handoff's own clear
 // ends the old session while runHandoff still runs)
@@ -372,24 +403,37 @@ export const clearHand = (h: Hand): void => {
   h.id = null
   h.queued = false
   h.elsewhere = false
+  h.fresh = false
+  h.asked = false
+  h.over = false
   h.stood = null
-  h.turn = { foreign: false, own: false }
+  h.turn = { foreign: false, own: false, asked: false }
 }
 
 // The origin kinds of a row at the door `prompt` that say another agent, session or task began the turn
 export const FOREIGN_KINDS: readonly string[] = ['peer', 'peer-send-message', 'task-notification']
 
-// A row of the main thread at the doors `prompt` and `delivery`: only the door, the kind and the agent id are read. A row of
-// one of FOREIGN_KINDS is foreign at `prompt` and is neither foreign nor his at `delivery` (a second notice or message delivered
-// into a turn a first one started); a row of any other kind, at either door, is his
+// A row of the main thread at the doors `prompt`, `delivery` and `command`: only the door, the kind, the agent id and, of a row
+// of his, whether its text asks for a handoff (asksHandoff) are read. A row of one of FOREIGN_KINDS is foreign at `prompt` and is neither foreign nor his at `delivery` (a second notice or message delivered
+// into a turn a first one started); a row of any other kind, at either door, is his. At `command` only a
+// slash command he typed that runs a turn is (origin composer, as in noteRow)
+const rowText = (e: Row): string => {
+  const content = isObj(e.message) ? e.message.content : undefined
+  if (typeof content === 'string') return content
+  return Array.isArray(content) ? content.map(b => (isObj(b) && b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('') : ''
+}
 export const noteHandRow = (h: Hand, e: Row): void => {
   if (typeof e.agentId === 'string' && e.agentId !== '') return
   const kind = isObj(e.origin) ? e.origin.kind : undefined
   if (typeof kind !== 'string') return
+  if (e.door === 'command' && kind === 'composer') h.turn.own = true
   if (e.door !== 'prompt' && e.door !== 'delivery') return
   if (FOREIGN_KINDS.includes(kind)) {
     if (e.door === 'prompt') h.turn.foreign = true
-  } else h.turn.own = true
+  } else {
+    h.turn.own = true
+    if (asksHandoff(rowText(e))) h.turn.asked = true
+  }
 }
 
 // A main-thread busy or waiting word, read before it clears the flag (handoff: whether the flag is true now). Every such word
@@ -406,20 +450,30 @@ export const noteHandWord = (h: Hand, word: Word, handoff: boolean): void => {
 // reply only isHandoff accepts, or after a handoff was queued only isClaudeGoHandoff, sets it with no id; any other reply leaves it false unless a handoff stood and the turn was not
 // his (foreign noted, own not), when it is put back, with a new id where it was a go-handoff and the mark is still set. The
 // note of the turn's rows and the note that a handoff stood end here.
-export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: number): boolean => {
+// `stoodDone`: whether the session stood done before the turn. What a done session (doneAtStop) hands on is a new task: no handoff,
+// now or at a later reminder; only one that carries an unfinished task on is. Not so for one he asked for (asked): that reply's
+// "done" is about the handoff. Nor does a Notify's reply (`quiet`) end one that stands.
+export const handAtStop = (h: Hand, text: unknown, sessionId: string, nowS: number, quiet = false, stoodDone = false): boolean => {
   const go = h.queued && isGoHandoff(text)
   const notHis = turnNotHis(h)
   const stood = h.stood
-  h.turn = { foreign: false, own: false }
+  const done = doneAtStop(stoodDone, !notHis && !quiet, finishedOf(text))
+  endElsewhere(h, quiet, stoodDone)
+  h.turn = { foreign: false, own: false, asked: false }
   h.stood = null
   h.id = null
+  if (done && !h.asked && !(quiet && stood !== null)) {
+    if (h.queued || h.elsewhere) h.over = true
+    h.queued = h.elsewhere = false
+    return false
+  }
   const newId = (): string => handoffIdOf({ sessionId, nowS, counter: (h.counter += 1) })
   if (go) {
     h.id = newId()
     return true
   }
-  if (isHandoff(text) || ((h.queued || h.elsewhere) && isClaudeGoHandoff(text))) return true
-  if (stood !== null && notHis) {
+  if (isHandoff(text, h.over) || ((h.queued || h.elsewhere) && isClaudeGoHandoff(text))) return true
+  if (stood !== null && (notHis || quiet)) {
     if (stood.go && h.queued) h.id = newId()
     return true
   }
@@ -432,9 +486,10 @@ export const turnNotHis = (h: Hand): boolean => h.turn.foreign && !h.turn.own
 
 // A main turn that ended with no Stop (an Esc, an abort): the note that a handoff stood is kept only for a turn that is not his,
 // as at a Stop, so a turn of his that he interrupts ends the handoff for good; the note of the turn's rows ends here
-export const endHandTurn = (h: Hand): void => {
-  if (!turnNotHis(h)) h.stood = null
-  h.turn = { foreign: false, own: false }
+export const endHandTurn = (h: Hand, quiet = false): void => {
+  if (!turnNotHis(h) && !quiet) h.stood = null
+  endElsewhere(h, quiet, false)
+  h.turn = { foreign: false, own: false, asked: false }
 }
 
 // Whether the id held may be offered: an id is held; the snapshot's flag is true; the main thread is idle; no background work;
@@ -561,7 +616,7 @@ export const doneAtStop = (prev: boolean, own: boolean, finished: boolean | null
 // ---------------------------------------------------------------- your turn
 
 // What a State cell says when its task waits for the user to do something: "waits on you", "waiting for your print", "needs you",
-// "blocked on your run", "your go needed", "on your word", "not without your go", "your step", "your part", "(you)",
+// "blocked on your run", "your go needed", "on your word", "not without your go", "your step", "(your part", "(you)",
 // "until you decide", "after you run it", "after your restart"
 const YOUR_TURN = new RegExp(
   [
@@ -1171,10 +1226,10 @@ const SUMMARY_TEXT = /^\s*This session is being continued from a previous conver
 const INTERRUPTED_TEXT = /^\s*\[Request interrupted by user\b/
 // A slash command as it was typed ("/restart"): no request until something replies. A path is not one
 const SLASH_TEXT = /^\s*\/[a-z][\w:-]*(?:\s|$)/i
-// What no one typed: `/context`'s answer, the size of an image a tool read, and what /usage-feed-tasks sends the model (its
+// What no one typed: `/context`'s answer, the size of an image a tool read, what the engine asks after a reply with no text, and what /usage-feed-tasks sends the model (its
 // notes above, and the prompt of prompt.ts by its first words, so that an earlier version's is known too)
 const NOT_TYPED =
-  /^\s*(?:## Context Usage\b|\[Image: (?:original|source)\b|The task table (?:is on|prompt is off): from now on,|When a task of mine has more than three steps, or will take more than a few minutes,)/
+  /^\s*(?:## Context Usage\b|\[Image: (?:original|source)\b|\[Your previous response had no visible output\b|The task table (?:is on|prompt is off): from now on,|When a task of mine has more than three steps, or will take more than a few minutes,)/
 // The reply the engine puts after a turn that was cut before its reply, when the conversation is resumed
 const NO_REPLY = 'No response requested.'
 
@@ -1194,36 +1249,55 @@ export const standingOf = (messages: readonly StandMessage[] | { deny: string })
   if (!Array.isArray(messages)) return null
   let at: Standing | null = null
   let queued: 'here' | 'elsewhere' | null = null
+  // Whether one was queued in the turn being read, and whether he asked for the last one there (Hand's fresh and asked)
+  let fresh = false
+  let asked = false
+  // Whether one for another folder is over (Hand's over)
+  let over = false
   const tools = new Map<unknown, unknown>()
   // The turn being read: whether a text of the user's is in it, whether anything answered, whether the phone's stop began it, and
   // its last reply, null while it has none
-  let turn: { own: boolean; began: boolean; stop: boolean; reply: string | null } | null = null
+  let turn: { own: boolean; began: boolean; stop: boolean; asked: boolean; reply: string | null } | null = null
   const end = (): void => {
     if (turn === null) return
     const was = at ?? NO_STANDING
     const { own, began, stop, reply } = turn
+    if (own || began) asked = fresh ? turn.asked && !was.done : asked && !own
     turn = null
     if (!own && !began) return
+    if (queued === 'elsewhere' && own && !fresh) {
+      queued = null
+      over = true
+    }
+    fresh = false
     if (reply === null) {
       at = { ...NO_STANDING, paused: true }
       return
     }
     const finished = finishedOf(reply)
+    const done = doneAtStop(was.done, own, finished)
+    // As in handAtStop
+    const newTask = done && !asked
+    if (newTask && queued !== null) {
+      queued = null
+      over = true
+    }
     at = {
-      handoff: isHandoff(reply) || (queued === 'here' && isGoHandoff(reply)) || (queued !== null && isClaudeGoHandoff(reply)) || (was.handoff && !own),
+      handoff: !newTask && (isHandoff(reply, over) || (queued === 'here' && isGoHandoff(reply)) || (queued !== null && isClaudeGoHandoff(reply)) || (was.handoff && !own)),
       paused: pausedAtStop(was.paused, own, openRowsOf(reply), stop, finished),
-      done: doneAtStop(was.done, own, finished),
+      done,
       your_turn: turnAtStop(was.your_turn, own, yourTurnOf(reply), stop, finished),
     }
   }
   // A text that begins a turn, or comes in the one that runs
-  const begin = (own: boolean, stop = false): void => {
+  const begin = (own: boolean, stop = false, asks = false): void => {
     if (turn !== null && turn.reply === null) {
       turn.own ||= own
+      turn.asked ||= asks
       turn.stop ||= stop
     } else {
       end()
-      turn = { own, began: false, stop, reply: null }
+      turn = { own, began: false, stop, asked: asks, reply: null }
     }
   }
   const readUserText = (raw: string): void => {
@@ -1236,20 +1310,25 @@ export const standingOf = (messages: readonly StandMessage[] | { deny: string })
       turn = null
       at = NO_STANDING
     } else if (INTERRUPTED_TEXT.test(text)) {
-      turn = { own: true, began: true, stop: false, reply: null }
+      turn = { own: true, began: true, stop: false, asked: false, reply: null }
       end()
     } else if (SLASH_TEXT.test(text) || LOCAL_COMMAND_ROW.test(text)) {
       // The turn before it is over; a reply to it is a turn of his
       if (turn === null || turn.reply !== null) end()
     } else if (text.trim() === STOP_TEXT) begin(true, true)
     else if (text.trim() === QUIET_TEXT || text.trim() === NOTIFY_TEXT) begin(false)
-    else if (text.trim() !== '' && !NOT_TYPED.test(text)) begin(true)
+    else if (text.trim() !== '' && !NOT_TYPED.test(text)) begin(true, false, asksHandoff(text.trim()))
   }
   for (const m of messages as readonly StandMessage[]) {
     if (m.role !== 'assistant') {
       for (const b of m.content) {
         if (b.type === 'tool_result') {
-          queued = queuedMark({ tool_name: tools.get(b.tool_use_id), tool_response: { stdout: resultText(b.content) } }) ?? queued
+          const mark = queuedMark({ tool_name: tools.get(b.tool_use_id), tool_response: { stdout: resultText(b.content) } })
+          if (mark !== null) {
+            queued = mark
+            fresh = true
+            over = false
+          }
           if (turn !== null) (turn as { reply: string | null }).reply = null
         } else if (b.type === 'text' && typeof b.text === 'string') readUserText(b.text)
       }
@@ -1268,7 +1347,7 @@ export const standingOf = (messages: readonly StandMessage[] | { deny: string })
       }
       continue
     }
-    turn ??= { own: true, began: true, stop: false, reply: null }
+    turn ??= { own: true, began: true, stop: false, asked: false, reply: null }
     turn.began = true
     turn.reply = uses.length === 0 && text.trim() !== '' ? text : null
   }

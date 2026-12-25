@@ -68,7 +68,10 @@ For each session, about every 10 seconds and at each change:
   the prompt", does not count), and names no Terminal tab unless it names a new, fresh or next session in a folder,
   and no "without" followed by "session" in one sentence, or ends "with:" and says start, session or fresh; or, in a session where the line described under "A
   handoff started from your iPhone" (below) was printed, a reply that says to type `/clear` and then `go`; or, in a session where that hook
-  queued a handoff for any folder, a reply that says to type `claude go` or `claude "go <task>"`, and
+  queued a handoff for any folder, a reply that says to type `claude go` or `claude "go <task>"` (one for another folder counts until your next request is
+  answered; from then on neither that sentence nor a code block that holds only that command does, until the mod is loaded anew). A reply that says its request
+  is finished (`done`, next) is no handoff, whatever it queues or proposes: that is a new task. Only one you asked for while your request was unfinished, in a message of at most 200
+  characters ("prep handoff"; only that yes or no is kept), and that was queued in the turn it came in, stays one: there "done" is about the handoff. And
   whether, when its last turn ended, Claude Code listed background work still running or a scheduled wake-up
   (`background`; only yes or no is sent, nothing of the work itself), and whether the session stopped before your
   request was done (`paused`; only yes is sent, nothing of the reply; "Paused", below), and whether the last reply says the request is
@@ -304,9 +307,9 @@ terminal: `/clear`, then `go`." when it does, and answers a first message of `go
 prompt. Without such a hook no button is ever offered, and nothing in this section changes what a session does.
 
 In a session whose main thread ran a Bash call that printed that line on a line of its own, a reply that names
-`/clear` and then `go` in one sentence that is not negated, whatever else the sentence says, reads as a handoff, and
-the mod makes an id of 16 hex digits for it. Any prompt ends the offer while its turn runs. After a turn that another
-agent's or another session's message or a background task's notice started, the handoff is offered again, under a new
+`/clear` and then `go` in one sentence that is not negated, whatever else the sentence says, reads as a handoff unless it says its
+request is finished, and the mod makes an id of 16 hex digits for it. Any prompt ends the offer while its turn runs. After a turn that another
+agent's or another session's message, a background task's notice or a Notify from your iPhone started, the handoff is offered again, under a new
 id; after a turn you started, or a question or tool request of the main thread in any turn, it is not. The id is
 offered only while the session is idle, with no background work and no question or tool request open (the main
 thread's or a subagent's), only in Apple's Terminal (the same check as for a click on a session's row, above) and
@@ -425,7 +428,7 @@ It reads and writes no file itself, and calls only `$.session`, `$.http`, `$.clo
 `$.command.register` for `/usage-feed-tasks`, `$.prompt.submit` for the handoff's `go` and for a command's prompt, `$.turn.abort` and `$.command.run` for a command,
 and, for the tab titles, the update, the click, the tab in front and the handoff's and the commands' Terminal checks
 above, `$.process.run`, and, since 1.16.0, `$.ui.log` for the one debug line about a refused command ("Commands from your
-iPhone" above). It also listens to the prompts and slash commands of the session, reading only a prompt's or a
+iPhone" above). It also listens to the prompts and slash commands of the session, reading only whether a prompt asks for a handoff (since 1.31.0), a prompt's or a
 slash command's origin kind (to end a hold when you type, since 1.24.0 to tell whether a turn is yours, for "Paused" below, and, since 1.15.0, to start the time spent at a slash command
 you type that runs a turn), whether a prompt entered (since 1.15.0; never the reason Claude Code gives when it did not),
 and whether a slash command is `/remote-control`, and, while a stop's guard is up (up to
@@ -618,6 +621,8 @@ starts with no state, as before.
 
 ## Changes
 
+- **1.31.0**: a session is sent as a handoff only while its own request is unfinished: a finished session that queues or proposes a new task is sent as done, and has no
+  handoff to start from your iPhone. One you asked for stays a handoff. One queued for another folder counts only until your next request is answered.
 - **1.30.0**: a resumed or restarted session is sent with the state its last replies left it in ("After a restart", above), where it had none until your next prompt.
 - **1.29.0**: a session whose current task waits for you is sent as your turn (`state.your_turn`), beside paused when that task is "next" or "in progress". A full
   count written after a percentage ("100% (6/6 tasks)") now counts as finished, as "Progress: 6/6 tasks" does.
